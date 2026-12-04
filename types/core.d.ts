@@ -1,9 +1,5 @@
 /** @param {any} v @returns {string} */
 export function canonicalStringify(v: any): string;
-/** @param {ArrayBuffer | ArrayLike<number>} buf @returns {string} */
-export function bufToBase64(buf: ArrayBuffer | ArrayLike<number>): string;
-/** @param {string} b64 @returns {ArrayBuffer} */
-export function base64ToBuf(b64: string): ArrayBuffer;
 /**
  * QUÉ CLASE ES CADA DATO DEL PERFIL: `public` o `private`
  * (`dotrino-vault/docs/datos-del-perfil.md` §2).
@@ -1011,15 +1007,7 @@ export function createIdentityCore({ kv: hostKv, peers, makeSync, keyStore: host
          *    perfil (§tarjeta). Le escribes a la persona, no al aparato desde el que te habló.
          * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
          */
-        encrypt({ recipients, plaintext }: HandlerParams): Promise<{
-            v: number;
-            iv: string;
-            ct: string;
-            wrap: Record<string, {
-                iv: string;
-                ct: string;
-            }>;
-        }>;
+        encrypt({ recipients, plaintext }: HandlerParams): Promise<import("./e2e.js").E2eEnvelope>;
         /**
          * Descifra. Busca MI envoltura por el id de mi llave de cifrado (v2); `myToken` ya no
          * hace falta y se acepta solo por compatibilidad de llamada.
@@ -1362,3 +1350,6 @@ export type Acta = import("./acta.js").Acta;
 export type HandlerParams = Record<string, any>;
 import * as Acta from './acta.js';
 import * as Content from './content.js';
+import { bufToBase64 } from './e2e.js';
+import { base64ToBuf } from './e2e.js';
+export { bufToBase64, base64ToBuf };

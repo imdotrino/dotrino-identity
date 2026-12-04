@@ -24,6 +24,7 @@ import * as Content from './content.js'
 import { syncPeers, stampOf } from './peerSync.js'
 import { assertionBody, cleanScopes, claimsAllowed, ASSERTION_DEFAULT_TTL_MS, ASSERTION_MAX_TTL_MS } from './assertion.js'
 import { pubkeyId as pubkeyIdOf, signWithDevice, keyLabel } from './capabilities.js'
+import { bufToBase64, base64ToBuf, encryptFor, decryptFrom } from './e2e.js'
 import { enrollDevice as remoteEnroll, requestSign as remoteSign, requestStore as remoteStore, requestDevices as remoteDevices, requestRenew as remoteRenew, requestAdmin as remoteAdmin, requestApproval as remoteApproval, requestRenounce as remoteRenounce, checkMembership as remoteCheck, registerLocalVault } from './remote.js'
 
 /**
@@ -149,45 +150,8 @@ export function canonicalStringify (v) {
   return '{' + ks.map(k => JSON.stringify(k) + ':' + canonicalStringify(v[k])).join(',') + '}'
 }
 
-/** @param {ArrayBuffer | ArrayLike<number>} buf @returns {string} */
-export function bufToBase64 (buf) {
-  const bytes = new Uint8Array(buf)
-  let s = ''
-  for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i])
-  return btoa(s)
-}
-
-/** @param {string} b64 @returns {ArrayBuffer} */
-export function base64ToBuf (b64) {
-  const s = atob(b64)
-  const bytes = new Uint8Array(s.length)
-  for (let i = 0; i < s.length; i++) bytes[i] = s.charCodeAt(i)
-  return bytes.buffer
-}
-
-/** @param {string | JsonWebKey} jwkStr @returns {Promise<CryptoKey>} */
-async function importPeerEncPubkey (jwkStr) {
-  const jwk = typeof jwkStr === 'string' ? JSON.parse(jwkStr) : jwkStr
-  return crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, true, [])
-}
-
-/** @param {any} myPriv  CryptoKey ECDH, o el asa de una llave del chip @param {CryptoKey} peerPub @returns {Promise<CryptoKey>} */
-async function deriveSharedAesKey (myPriv, peerPub) {
-  if (myPriv?.external) {
-    // Llave EXTERNA: el chip da los 32 bytes del secreto ECDH, que es exactamente lo que
-    // `deriveKey` ECDH→AES-256 usa por dentro. Mismo AES, sin que la privada salga.
-    const { kty, crv, x, y } = await crypto.subtle.exportKey('jwk', peerPub)
-    const bits = await myPriv.deriveBits(JSON.stringify({ kty, crv, x, y }))
-    return crypto.subtle.importKey('raw', bits, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt'])
-  }
-  return crypto.subtle.deriveKey(
-    { name: 'ECDH', public: peerPub },
-    myPriv,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  )
-}
+// El sobre de persona a persona y sus piezas viven en e2e.js (puras, sin el par de este núcleo).
+export { bufToBase64, base64ToBuf }
 
 /** @param {any} privateKey  CryptoKey ECDSA, o el asa de una llave del chip @param {Uint8Array<ArrayBuffer>} bytes @returns {Promise<string>} */
 async function signBytes (privateKey, bytes) {
@@ -946,10 +910,6 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     if (Array.isArray(r?.items)) return { ...r, items: await abrirContextos(r.items, pid) }
     return r
   }
-
-  /** Id estable y corto de una llave de cifrado: con esto se indexan las envolturas. */
-  /** @param {string} encPub */
-  const encKeyId = async (encPub) => (await pubkeyIdOf(encPub)).slice(0, 16)
 
   /** @returns {VaultLink | null} */
   const loadVaultCert = () => { try { return JSON.parse(kv.getItem(VAULT_CERT_STORAGE) || 'null') } catch (_) { return null } }
@@ -4045,11 +4005,6 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     async encrypt ({ recipients, plaintext }) {
       if (!Array.isArray(recipients) || recipients.length === 0) throw new Error('recipients required')
       if (typeof plaintext !== 'string') throw new Error('plaintext required')
-      const k = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, true, ['encrypt', 'decrypt'])
-      const kRaw = await crypto.subtle.exportKey('raw', k)
-      const iv = crypto.getRandomValues(new Uint8Array(12))
-      const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(plaintext))
-
       // Expandir cada destinatario a TODOS los dispositivos de su perfil que conozcamos.
       const encPubs = new Set()
       const peers = loadPeers()
@@ -4059,19 +4014,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         const card = (r.publickey && peers[r.publickey]?.card) || null
         for (const kk of (card?.keys || [])) if (kk.encPub) encPubs.add(kk.encPub)
       }
-
-      /** @type {Record<string, { iv: string, ct: string }>} */
-      const wrap = {}
-      for (const encPub of encPubs) {
-        try {
-          const peerPub = await importPeerEncPubkey(encPub)
-          const sharedKey = await deriveSharedAesKey(encKeypair.privateKey, peerPub)
-          const wrapIv = crypto.getRandomValues(new Uint8Array(12))
-          const wrappedCt = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, sharedKey, kRaw)
-          wrap[await encKeyId(encPub)] = { iv: bufToBase64(wrapIv), ct: bufToBase64(new Uint8Array(wrappedCt)) }
-        } catch (e) { /* destinatario omitido */ }
-      }
-      return { v: 2, iv: bufToBase64(iv), ct: bufToBase64(new Uint8Array(ct)), wrap }
+      return encryptFor({ myEncPrivateKey: encKeypair.privateKey, encPubs, plaintext })
     },
 
     /**
@@ -4080,17 +4023,11 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
      * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
      */
     async decrypt ({ senderEncryptionPubkey, myToken, envelope }) {
-      if (!senderEncryptionPubkey) throw new Error('senderEncryptionPubkey required')
-      if (!envelope || (envelope.v !== 1 && envelope.v !== 2)) throw new Error('Unsupported envelope')
-      const myId = await encKeyId(encPublickeyJwkStr)
-      const myEntry = envelope.wrap && (envelope.wrap[myId] || (myToken ? envelope.wrap[myToken] : null))
-      if (!myEntry) throw new Error('this device is not among the message recipients')
-      const senderPub = await importPeerEncPubkey(senderEncryptionPubkey)
-      const sharedKey = await deriveSharedAesKey(encKeypair.privateKey, senderPub)
-      const kRaw = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBuf(myEntry.iv) }, sharedKey, base64ToBuf(myEntry.ct))
-      const k = await crypto.subtle.importKey('raw', kRaw, { name: 'AES-GCM', length: 256 }, false, ['decrypt'])
-      const ptBytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: base64ToBuf(envelope.iv) }, k, base64ToBuf(envelope.ct))
-      return { plaintext: new TextDecoder().decode(ptBytes) }
+      const plaintext = await decryptFrom({
+        myEncPrivateKey: encKeypair.privateKey, myEncPub: encPublickeyJwkStr,
+        senderEncPub: senderEncryptionPubkey, envelope, myToken
+      })
+      return { plaintext }
     },
 
     async exportIdentity () {

@@ -22,6 +22,7 @@
     "vault/avatar.js",
     "vault/assertion.js",
     "vault/acta.js",
-    "vault/vaultSeal.js"
+    "vault/vaultSeal.js",
+    "vault/e2e.js"
   ]
 }

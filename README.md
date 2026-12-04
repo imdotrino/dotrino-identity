@@ -124,6 +124,21 @@ Mismo registro de `peers` que arriba, pero filtrado por flag `isContact: true`. 
 - `id.encrypt(recipients, plaintext)` → `{v:1, iv, ct, wrap}` envelope. `recipients` = `[{token, encryptionPubkey}]`. AES-256-GCM con clave efímera por mensaje, envuelta para cada destinatario vía ECDH(P-256). El campo `token` puede ser cualquier identificador estable (en messenger se usa la pubkey del destinatario para sobrevivir cambios de token del proxy).
 - `id.decrypt(senderEncryptionPubkey, myToken, envelope)` → `{ plaintext }`. Forward-secrecy por mensaje (clave simétrica nueva cada vez).
 
+**El mismo sobre sin el iframe: `@dotrino/identity/e2e` (0.140.0+).** Para un aparato headless
+que tiene su propia llave de cifrado (un agente de `@dotrino/remote-agent`). Son las funciones
+que usa el núcleo por dentro, así que el sobre es byte a byte el mismo y prueba igual quién lo
+selló:
+
+```js
+import { keyIdentity, encryptFor, decryptFrom } from '@dotrino/identity/e2e'
+import { identitySealing } from '@dotrino/proxy-client'
+
+// encPub (JWK en texto) + privateKey (CryptoKey ECDH, con deriveKey o solo deriveBits)
+client.updateConfig({ myEncPub: encPub, sealing: identitySealing(keyIdentity({ encPub, privateKey }), { app: 'messenger' }) })
+```
+
+`keyIdentity` no expande destinatarios por su tarjeta: cifra a las llaves que se le dan.
+
 ### Firma genérica (0.7.0+)
 
 - `id.signData(data)` → `{ signature, publickey }` con encoding canonical-JSON. Lo usa el messenger para construir sobres `identify` que el proxy verifica con su `verifySignatureWithJWK`.
