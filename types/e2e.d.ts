@@ -1,19 +1,3 @@
-/**
- * e2e.js — EL SOBRE DE PERSONA A PERSONA (v2), como funciones puras.
- *
- * Es el sobre que arma `identity.encrypt` y abre `identity.decrypt`: una clave AES nueva por
- * mensaje, envuelta para cada destinatario con ECDH entre la llave de cifrado de QUIEN MANDA y
- * la del destinatario. Por eso prueba de quién viene: solo lo pudo armar quien tiene la privada
- * de esa llave (el puente `identitySealing` de `@dotrino/proxy-client` la entrega como
- * `senderEncPub`).
- *
- * Vivía solo dentro del núcleo, atado a SU par de llaves. Sale aquí para que un aparato
- * headless que tiene su propia llave de cifrado (un agente de `@dotrino/remote-agent`) arme y
- * abra el MISMO sobre que una app del navegador, sin una segunda copia de la cripto. El núcleo
- * usa estas mismas funciones.
- *
- * No hay cripto nueva: ECDH P-256 + AES-GCM, como siempre.
- */
 /** @param {ArrayBuffer | ArrayLike<number>} buf @returns {string} */
 export function bufToBase64(buf: ArrayBuffer | ArrayLike<number>): string;
 /** @param {string} b64 @returns {ArrayBuffer} */
@@ -29,7 +13,12 @@ export function importPeerEncPubkey(jwkStr: string | JsonWebKey): Promise<Crypto
 export function deriveSharedAesKey(myPriv: any, peerPub: CryptoKey): Promise<CryptoKey>;
 /**
  * Id estable y corto de una llave de cifrado: con esto se indexan las envolturas. Es el
- * `pubkeyId` de `capabilities.js` (SHA-256 del JWK canónico) cortado a 16.
+ * `pubkeyId` de `keyid.js` (SHA-256 del JWK canónico) cortado a 16.
+ *
+ * IMPORT ESTÁTICO, y no es estética: un service worker (la extensión de contraseñas) no
+ * admite `import()` dinámico. Con `await import('./capabilities.js')` aquí, cada envoltura
+ * fallaba dentro del `catch` de `encryptFor` y el sobre salía SIN destinatarios: la bóveda
+ * lo recibía, «no es para mí», y la extensión veía silencio (0.140.0, arreglado en 0.140.1).
  * @param {string} encPub
  * @returns {Promise<string>}
  */

@@ -75,3 +75,17 @@ test('una llave que no se puede importar se omite y el sobre queda sin ella', as
   const env = await encryptFor({ myEncPrivateKey: a.privateKey, encPubs: [b.encPub, 'no-es-una-llave'], plaintext: 'x' })
   assert.equal(Object.keys(env.wrap).length, 1)
 })
+
+test('sin NINGÚN destinatario sellable no sale un sobre vacío: se para con la causa', async () => {
+  const a = await encKeys()
+  await assert.rejects(
+    () => encryptFor({ myEncPrivateKey: a.privateKey, encPubs: ['no-es-una-llave'], plaintext: 'x' }),
+    (e) => e.code === 'no-recipients' && /no recipient could be sealed/.test(e.message))
+})
+
+test('e2e.js no usa import() dinámico: un service worker no lo admite (0.140.0 sellaba sobres vacíos en la extensión)', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const src = await readFile(new URL('../vault/e2e.js', import.meta.url), 'utf8')
+  const code = src.split('\n').filter((l) => !/^\s*(\*|\/\/|\/\*)/.test(l)).join('\n')
+  assert.doesNotMatch(code, /\bimport\s*\(/)
+})

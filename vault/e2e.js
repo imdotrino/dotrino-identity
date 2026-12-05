@@ -15,6 +15,8 @@
  * No hay cripto nueva: ECDH P-256 + AES-GCM, como siempre.
  */
 
+import { pubkeyId } from './keyid.js'
+
 /** @param {ArrayBuffer | ArrayLike<number>} buf @returns {string} */
 export function bufToBase64 (buf) {
   const bytes = new Uint8Array(buf)
@@ -68,12 +70,16 @@ export async function deriveSharedAesKey (myPriv, peerPub) {
 
 /**
  * Id estable y corto de una llave de cifrado: con esto se indexan las envolturas. Es el
- * `pubkeyId` de `capabilities.js` (SHA-256 del JWK canónico) cortado a 16.
+ * `pubkeyId` de `keyid.js` (SHA-256 del JWK canónico) cortado a 16.
+ *
+ * IMPORT ESTÁTICO, y no es estética: un service worker (la extensión de contraseñas) no
+ * admite `import()` dinámico. Con `await import('./capabilities.js')` aquí, cada envoltura
+ * fallaba dentro del `catch` de `encryptFor` y el sobre salía SIN destinatarios: la bóveda
+ * lo recibía, «no es para mí», y la extensión veía silencio (0.140.0, arreglado en 0.140.1).
  * @param {string} encPub
  * @returns {Promise<string>}
  */
 export async function encKeyId (encPub) {
-  const { pubkeyId } = await import('./capabilities.js')
   return (await pubkeyId(encPub)).slice(0, 16)
 }
 
@@ -100,6 +106,8 @@ export async function encryptFor ({ myEncPrivateKey, encPubs, plaintext }) {
   const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, k, new TextEncoder().encode(plaintext))
   /** @type {Record<string, { iv: string, ct: string }>} */
   const wrap = {}
+  /** @type {any} */
+  let lastError = null
   for (const encPub of new Set(encPubs)) {
     try {
       const peerPub = await importPeerEncPubkey(encPub)
@@ -107,7 +115,13 @@ export async function encryptFor ({ myEncPrivateKey, encPubs, plaintext }) {
       const wrapIv = crypto.getRandomValues(new Uint8Array(12))
       const wrappedCt = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: wrapIv }, sharedKey, kRaw)
       wrap[await encKeyId(encPub)] = { iv: bufToBase64(wrapIv), ct: bufToBase64(new Uint8Array(wrappedCt)) }
-    } catch (_) { /* destinatario omitido: lo mira quien llama */ }
+    } catch (e) { lastError = e /* destinatario omitido; si no queda NINGUNO, se para abajo */ }
+  }
+  // UN SOBRE SIN ENVOLTURAS NO LO ABRE NADIE, y salir así es fallar en silencio: el otro lado
+  // lo descarta («no es para mí») y quien pidió solo ve que nadie contesta. Se para aquí, con
+  // la causa.
+  if (Object.keys(wrap).length === 0) {
+    throw Object.assign(new Error('encryptFor: no recipient could be sealed' + (lastError ? ` (${lastError.message})` : '')), { code: 'no-recipients' })
   }
   return { v: 2, iv: bufToBase64(iv), ct: bufToBase64(new Uint8Array(ct)), wrap }
 }

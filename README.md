@@ -124,7 +124,7 @@ Mismo registro de `peers` que arriba, pero filtrado por flag `isContact: true`. 
 - `id.encrypt(recipients, plaintext)` → `{v:1, iv, ct, wrap}` envelope. `recipients` = `[{token, encryptionPubkey}]`. AES-256-GCM con clave efímera por mensaje, envuelta para cada destinatario vía ECDH(P-256). El campo `token` puede ser cualquier identificador estable (en messenger se usa la pubkey del destinatario para sobrevivir cambios de token del proxy).
 - `id.decrypt(senderEncryptionPubkey, myToken, envelope)` → `{ plaintext }`. Forward-secrecy por mensaje (clave simétrica nueva cada vez).
 
-**El mismo sobre sin el iframe: `@dotrino/identity/e2e` (0.140.0+).** Para un aparato headless
+**El mismo sobre sin el iframe: `@dotrino/identity/e2e` (0.140.1+; la 0.140.0 sellaba sobres vacíos dentro de un service worker).** Para un aparato headless
 que tiene su propia llave de cifrado (un agente de `@dotrino/remote-agent`). Son las funciones
 que usa el núcleo por dentro, así que el sobre es byte a byte el mismo y prueba igual quién lo
 selló:
