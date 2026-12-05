@@ -100,5 +100,10 @@
   },
   "peerDependencies": {
     "@dotrino/proxy-client": ">=0.20.0"
+  },
+  "dotrino": {
+    "site": "id",
+    "dist": "vault",
+    "build": "bash scripts/build-vault-site.sh"
   }
 }
