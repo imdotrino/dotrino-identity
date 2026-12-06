@@ -571,6 +571,8 @@ export async function requestStore ({ master, proxy, device, cert, acta = null, 
 }
 
 /** Lo que tarda en dejar de valer una respuesta de cajón (la misma ventana que los servicios). */
+/** El pilar de la bóveda en una variable: ver PILAR_VAULT en core.js. */
+const PILAR_VAULT = '@dotrino/vault'
 const DRAWER_FRESH_MS = 5 * 60 * 1000
 
 /**
@@ -585,8 +587,10 @@ const DRAWER_FRESH_MS = 5 * 60 * 1000
  * @returns {Promise<{ sealed: any, acta: any }>}
  */
 export async function requestDrawer ({ master, proxy, device, cert, acta = null, ns, onRevoked, timeoutMs = 20000 } = /** @type {any} */ ({})) {
-  const { makeEphemeralKey, openSealed } = await import('@dotrino/vault/sealed')
-  const { verifyResponder } = await import('@dotrino/vault/drawer')
+  // Por la variable y no escrito: las apps empaquetan este archivo (vía core.js) sin
+  // `@dotrino/vault` instalado; solo corre en el iframe o en Node (ver PILAR_VAULT en core.js).
+  const { makeEphemeralKey, openSealed } = await import(/* @vite-ignore */ `${PILAR_VAULT}/sealed`)
+  const { verifyResponder } = await import(/* @vite-ignore */ `${PILAR_VAULT}/drawer`)
   const eph = await makeEphemeralKey()
   const res = await vaultRpc({ master, proxy, device, cert, acta, onRevoked, timeoutMs, sendType: 'vault.secrets', okType: 'vault.secrets.result', data: { op: 'secrets', ns, ek: eph.ek, publicOnly: true } })
   const body = res?.body

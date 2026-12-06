@@ -915,7 +915,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       }
       return handleVaultError(e)
     }
-    const { openDrawer } = await import('@dotrino/vault/drawer')
+    const { openDrawer } = await import(/* @vite-ignore */ `${PILAR_VAULT}/drawer`)
     const acta = loadActa()
     const vars = await openDrawer(got.sealed, {
       openWrap: (/** @type {any} */ wrap) => Content.openWrap({ wrap, myEncPrivateKey: encKeypair.privateKey }),
