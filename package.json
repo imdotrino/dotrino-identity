@@ -1,6 +1,6 @@
 {
   "name": "@dotrino/identity",
-  "version": "0.142.1",
+  "version": "0.143.0",
   "description": "Identidad y rating de usuarios compartidos entre apps de Dotrino (vault iframe + postMessage)",
   "type": "module",
   "main": "src/index.js",
@@ -94,7 +94,7 @@
   },
   "devDependencies": {
     "@dotrino/opaque": "0.1.0",
-    "@dotrino/proxy-client": "0.52.0",
+    "@dotrino/proxy-client": "0.53.1",
     "@types/node": "^22.0.0",
     "fake-indexeddb": "^6.2.5",
     "typescript": "5.9.3"

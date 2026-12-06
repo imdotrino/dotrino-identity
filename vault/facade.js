@@ -264,6 +264,7 @@ export class IdentityFacade {
   /** @param {string} method @param {any} args @param {{ wake?: boolean }} [opts] */
   vaultStore (method, args, { wake = true } = {}) { return this._h('vaultStore', { method, args, wake }) }
   vaultTransport (op = 'status') { return this._h('vaultTransport', { op }) }
+  get transport () { return { ice: () => this.vaultTransport('ice'), mailbox: () => this.vaultTransport('mailbox') } }
   /** @param {any} opts */
   listVaultDevices (opts) { return this._h('listVaultDevices', opts || {}) }
   getVaultCert () { return this._h('getVaultCert') }

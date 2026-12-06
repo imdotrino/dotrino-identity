@@ -50,6 +50,37 @@ for (const v of VENDORED) {
 }
 
 /**
+ * Lo que la copia importa por ruta relativa tiene que estar EN la copia. `files` es una lista a
+ * mano: proxy-client 0.53.0 añadió `mailbox.js`, la lista no, y el iframe habría fallado al cargar
+ * el cliente (2026-12-06). Esto no necesita el repo hermano: mira solo la copia.
+ */
+test('la copia trae todo lo que importa por ruta relativa', async () => {
+  const { readdir } = await import('node:fs/promises')
+  const { existsSync } = await import('node:fs')
+  const missing = []
+  for (const v of VENDORED) {
+    const root = join(here, v.to)
+    const walk = async (dir) => {
+      for (const e of await readdir(dir, { withFileTypes: true })) {
+        const p = join(dir, e.name)
+        if (e.isDirectory()) { await walk(p); continue }
+        if (!e.name.endsWith('.js')) continue
+        const src = await readFile(p, 'utf8')
+        // Solo los estáticos: los `import()` dinámicos de la copia son de Node (BlueZ, mDNS) y el
+        // navegador no los carga nunca.
+        for (const m of src.matchAll(/^\s*(?:import|export)\b[^'"]*?from\s*['"](\.{1,2}\/[^'"]+)['"]/gm)) {
+          const target = join(dirname(p), m[1])
+          if (!target.startsWith(root)) continue   // sale de la copia: lo resuelve el import map
+          if (!existsSync(target)) missing.push(`${p.slice(here.length + 1)} → ${m[1]}`)
+        }
+      }
+    }
+    await walk(root)
+  }
+  assert.deepEqual(missing, [], 'imports relativos sin archivo en la copia: añádelos a `files` de vendor.mjs')
+})
+
+/**
  * Lo que el iframe importa por nombre tiene que estar en su import map, o el navegador
  * falla en tiempo de carga y no lo ve nadie hasta que alguien empareja. `sealing.js`
  * (proxy-client ≥ 0.13) añadió `@dotrino/identity/content` y por poco entra sin él.

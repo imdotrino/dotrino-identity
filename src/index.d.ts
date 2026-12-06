@@ -201,6 +201,11 @@ export class Identity {
   vaultTransport (op?: 'status'): Promise<{ turn: boolean, mailbox: boolean }>
   vaultTransport (op: 'ice'): Promise<{ iceServers: Array<{ urls: string | string[], username?: string, credential?: string }>, expires: number }>
   vaultTransport (op: 'mailbox'): Promise<{ put: string, get: string, key: string, expires: number }>
+  /** `vaultTransport('ice' | 'mailbox')` con la forma de la opción `transport` de `@dotrino/proxy-client`. */
+  readonly transport: {
+    ice (): Promise<{ iceServers: Array<{ urls: string | string[], username?: string, credential?: string }>, expires: number }>
+    mailbox (): Promise<{ put: string, get: string, key: string, expires: number }>
+  }
   listVaultDevices (): Promise<{ devices: any[]; revoked: any[] }>
   /**
    * Pedidos de aprobación de la cuenta activa (o de otra, con `profile`).

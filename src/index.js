@@ -631,6 +631,16 @@ export class Identity {
   }
 
   /**
+   * El transporte del perfil tal como lo pide `@dotrino/proxy-client` (≥ 0.53.0):
+   * `new WebSocketProxyClient({ transport: identity.transport })`. Cada llamada pide al iframe
+   * lo corto (TURN de 10 min, URLs firmadas); los errores llevan el `code` de `vaultTransport`.
+   * @type {IdentityApi['transport']}
+   */
+  get transport () {
+    return { ice: () => this.vaultTransport('ice'), mailbox: () => this.vaultTransport('mailbox') }
+  }
+
+  /**
    * CONSOLA REMOTA: administra el perfil desde este dispositivo, contra la bóveda
    * (`dotrino-vault/docs/consola-remota.md`). `op`: `pending` · `pair` · `approve` ·
    * `reject` · `revoke` · `audit`.
