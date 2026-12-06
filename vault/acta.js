@@ -171,7 +171,7 @@ const conCampoSellador = (acta) => Number(acta?.v) < V_SIN_CAMPO_SELLADOR
  * el rol de master, que no se delega. Así un dispositivo con `admin` robado hace daño
  * acotado y **reversible** (se le revoca), en vez de poder dejarte fuera de tu cuenta.
  */
-export const CAPS = Object.freeze(['sign', 'store', 'read', 'admin', 'approve', 'passwords', 'sealer', 'unattended', 'replica', 'terminal', 'desktop'])
+export const CAPS = Object.freeze(['sign', 'store', 'read', 'admin', 'approve', 'passwords', 'sealer', 'unattended', 'replica', 'terminal', 'desktop', 'transport'])
 
 /** Capacidades de un DISPOSITIVO (sin CN): acceso a todo lo del usuario. */
 /**
@@ -222,8 +222,15 @@ export const CAPS = Object.freeze(['sign', 'store', 'read', 'admin', 'approve', 
  * piden el permiso ADEMÁS de `sign`. Los dos conceden, no restringen (ver `checkShape`): un
  * lector viejo los ignora y niega, que es el lado estricto. No tienen scope de certificado,
  * como `unattended`: los mira el agente en el acta.
+ *
+ * `transport` es RECIBIR EL CAJÓN `transport`: el TURN y el buzón del perfil (dueño,
+ * 2026-12-06, `dotrino-proxy-client/docs/transporte-del-perfil.md`). No hay TURN público:
+ * el relevo remoto lo pone cada cuenta. El cajón se envuelve a los aparatos con este permiso
+ * y cada uno saca de él sus credenciales cortas; la bóveda cerrada no abre cajones, así que
+ * no podría emitirlas ella. Su scope es el de secretos de ese cajón
+ * (`vault:secrets:transport`), y por eso pide el cajón por el mismo camino que un servicio.
  */
-export const DEVICE_CAPS = Object.freeze(['sign', 'store', 'read', 'admin', 'approve', 'passwords', 'sealer', 'unattended', 'replica', 'terminal', 'desktop'])
+export const DEVICE_CAPS = Object.freeze(['sign', 'store', 'read', 'admin', 'approve', 'passwords', 'sealer', 'unattended', 'replica', 'terminal', 'desktop', 'transport'])
 
 /**
  * Lo que recibe un dispositivo recién emparejado. `admin` **no está**: no se
@@ -280,6 +287,9 @@ export const VAULT_CN = 'vault'
 /** @param {unknown} cn @returns {cn is string} */
 const hasDrawer = (cn) => isValidCn(cn) && cn !== VAULT_CN
 
+/** El cajón del transporte del perfil, que se reparte por el permiso `transport`. */
+export const TRANSPORT_DRAWER = 'transport'
+
 /**
  * El scope del cajón de un servicio: el miembro `proxy` obtiene `vault:secrets:proxy` y nada
  * más — no existe un scope de secretos «de todos».
@@ -288,7 +298,7 @@ const hasDrawer = (cn) => isValidCn(cn) && cn !== VAULT_CN
 export const cnScope = (cn) => (hasDrawer(cn) ? 'vault:secrets:' + cn : null)
 
 /** Compat: el mapa directo, para las capacidades de dispositivo. */
-export const CAP_SCOPE = Object.freeze({ sign: 'vault:sign', store: 'vault:store', read: 'vault:read', admin: 'vault:admin', approve: 'vault:approve', passwords: 'vault:passwords', sealer: 'vault:sealer', replica: 'vault:replica' })
+export const CAP_SCOPE = Object.freeze({ sign: 'vault:sign', store: 'vault:store', read: 'vault:read', admin: 'vault:admin', approve: 'vault:approve', passwords: 'vault:passwords', sealer: 'vault:sealer', replica: 'vault:replica', transport: 'vault:secrets:transport' })
 
 /** @param {string} s */
 const enc = (s) => new TextEncoder().encode(s)
@@ -1433,7 +1443,12 @@ export function memberCanScope (acta, pub, scope, extraRenounces = []) {
  */
 export function memberCanReadSecrets (acta, pub, ns, extraRenounces = []) {
   const m = (acta?.members || []).find((x) => x.pub === pub)
-  return !!m && hasDrawer(m.cn) && m.cn === ns
+  if (!m) return false
+  // EL CAJÓN `transport` LO LEE QUIEN TENGA EL PERMISO `transport` (además de un servicio
+  // con ese `cn`, como cualquier cajón). Es el único cajón que se reparte por permiso, porque
+  // es el único que necesitan los aparatos y no un servicio.
+  if (ns === TRANSPORT_DRAWER && memberCan(acta, pub, 'transport', extraRenounces)) return true
+  return hasDrawer(m.cn) && m.cn === ns
 }
 
 /**

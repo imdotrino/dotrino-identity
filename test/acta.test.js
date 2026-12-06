@@ -142,12 +142,12 @@ test('renuncia: unilateral, solo quita, y no la puede falsificar otro', async ()
   // `sealer` entra en la lista desde 2026-08-30: sellar es un permiso de aparato, y este
   // miembro los tiene todos. De paso queda probado que una bóveda puede RENUNCIAR a sellar.
   // `sealer` entra desde 2026-08-30, `unattended` desde 2026-09-01, `replica` desde
-  // 2026-09-02, `terminal` y `desktop` desde 2026-11-16 (`passkeys` estuvo de 2026-09-19 a 2026-10-16, fusionado en `passwords`):
+  // 2026-09-02, `terminal` y `desktop` desde 2026-11-16, `transport` desde 2026-12-06 (`passkeys` estuvo de 2026-09-19 a 2026-10-16, fusionado en `passwords`):
   // son permisos de aparato, y este miembro los tiene TODOS (se admitió con `...CAPS`). Se
   // listan a mano —y no como `CAPS.filter(...)`— para que añadir o quitar un permiso ponga
   // esta prueba en rojo: que la lista cambie sin que nadie lo mire es justo lo que no se quiere.
   assert.deepEqual(effectiveCaps(dos, b.pub, [r]),
-    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'unattended'],
+    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'transport', 'unattended'],
     'se honra sin tocar el acta')
 
   // Falsificada por otro miembro: no vale.
@@ -157,7 +157,7 @@ test('renuncia: unilateral, solo quita, y no la puede falsificar otro', async ()
   // El master la absorbe: queda en el acta y el seq avanza.
   const tres = await step(dos, [{ op: 'renounce', record: r }], a)
   assert.deepEqual(effectiveCaps(tres, b.pub),
-    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'unattended'])
+    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'transport', 'unattended'])
   assert.equal(tres.renounced.length, 1)
 })
 
@@ -686,4 +686,24 @@ test('terminal y desktop: permisos de aparato, y sign no los implica', async () 
   assert.equal(memberCan(acta, tel.pub, 'desktop'), true)
   assert.equal(memberCan(acta, pc.pub, 'terminal'), false)
   assert.equal(memberCan(acta, pc.pub, 'desktop'), false)
+})
+
+test('transport: el cajón `transport` lo lee quien tiene el permiso, y nadie más por eso', async () => {
+  const a = await key(); const b = await key(); const c = await key(); const s = await key()
+  const g = await sealActa({ acta: genesisActa({ pub: a.pub }), privateJwk: a.privateJwk })
+  const acta = await step(g, [
+    { op: 'admit', member: { pub: b.pub, caps: ['sign', 'transport'] } },
+    { op: 'admit', member: { pub: c.pub, caps: ['sign'] } },
+    { op: 'admit', member: { pub: s.pub, cn: 'proxy', caps: [] } }
+  ], a)
+  assert.equal(memberCanReadSecrets(acta, b.pub, 'transport'), true, 'con el permiso')
+  assert.equal(memberCanReadSecrets(acta, c.pub, 'transport'), false, 'sin el permiso')
+  assert.equal(memberCanReadSecrets(acta, s.pub, 'transport'), false, 'un servicio de otro cajón')
+  // El permiso abre ESE cajón y ningún otro.
+  assert.equal(memberCanReadSecrets(acta, b.pub, 'proxy'), false)
+  assert.ok(memberScopes(acta, b.pub).includes('vault:secrets:transport'))
+  assert.equal(capScope('transport'), 'vault:secrets:transport')
+  // Renunciar al permiso lo quita.
+  const r = await makeRenounce({ member: b.pub, caps: ['transport'], privateJwk: b.privateJwk })
+  assert.equal(memberCanReadSecrets(acta, b.pub, 'transport', [r]), false)
 })

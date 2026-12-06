@@ -657,6 +657,13 @@ export const CAPS: readonly string[];
  * piden el permiso ADEMÁS de `sign`. Los dos conceden, no restringen (ver `checkShape`): un
  * lector viejo los ignora y niega, que es el lado estricto. No tienen scope de certificado,
  * como `unattended`: los mira el agente en el acta.
+ *
+ * `transport` es RECIBIR EL CAJÓN `transport`: el TURN y el buzón del perfil (dueño,
+ * 2026-12-06, `dotrino-proxy-client/docs/transporte-del-perfil.md`). No hay TURN público:
+ * el relevo remoto lo pone cada cuenta. El cajón se envuelve a los aparatos con este permiso
+ * y cada uno saca de él sus credenciales cortas; la bóveda cerrada no abre cajones, así que
+ * no podría emitirlas ella. Su scope es el de secretos de ese cajón
+ * (`vault:secrets:transport`), y por eso pide el cajón por el mismo camino que un servicio.
  */
 export const DEVICE_CAPS: readonly string[];
 /**
@@ -677,6 +684,8 @@ export function isValidCn(cn: unknown): cn is string;
  * su nombre: este `cn` no abre ninguno, tampoco uno que se llame igual.
  */
 export const VAULT_CN: "vault";
+/** El cajón del transporte del perfil, que se reparte por el permiso `transport`. */
+export const TRANSPORT_DRAWER: "transport";
 export function cnScope(cn: unknown): string | null;
 /** Compat: el mapa directo, para las capacidades de dispositivo. */
 export const CAP_SCOPE: Readonly<{
@@ -688,6 +697,7 @@ export const CAP_SCOPE: Readonly<{
     passwords: "vault:passwords";
     sealer: "vault:sealer";
     replica: "vault:replica";
+    transport: "vault:secrets:transport";
 }>;
 export function isEncPub(v: unknown): v is string;
 /**
