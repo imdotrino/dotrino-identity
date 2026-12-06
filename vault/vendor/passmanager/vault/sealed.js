@@ -17,8 +17,8 @@
 
 import { SEALED_OPS } from '../transport/protocol.js'
 import { VaultError, CODES } from './errors.js'
-import { hostOf, registrableDomain, findForUrl } from '../match.js'
-import { profileKeys, siteIndex, fieldIndex, passkeyIndex, valueDigest } from '../sealed/keys.js'
+import { findForUrl } from '../match.js'
+import { profileKeys, siteIndex, siteHashes, fieldIndex, passkeyIndex, valueDigest } from '../sealed/keys.js'
 import { buildSealedEntry, buildSealedPatch, buildProfileKey, openSealedEntry, makeOpener } from '../sealed/device.js'
 import { openView, PASSKEY_FIELD } from '../sealed/entry.js'
 import { fieldKey, normalizeFields } from '../fields.js'
@@ -127,22 +127,9 @@ export class SealedVault {
    */
   async #hashesFor (url) {
     const { kidx } = await this.keys()
-    const host = hostOf(url)
-    if (!host) return []
-    const base = registrableDomain(host)
-    const variantes = new Set([host])
-    let actual = host
-    while (actual.includes('.') && actual !== base) {
-      actual = actual.slice(actual.indexOf('.') + 1)
-      variantes.add(actual)
-    }
-    const out = []
-    for (const v of variantes) {
-      out.push(await siteIndex(kidx, v))
-      out.push(await siteIndex(kidx, '*.' + v))
-    }
-    return out
+    return siteHashes(kidx, url)
   }
+
 
   /**
    * QUÉ HAY PARA ESTE SITIO. Las huellas son un filtro previo; el emparejamiento de verdad
@@ -181,7 +168,9 @@ export class SealedVault {
     await this.#request('pm2.put', sobre)
     // La vista se devuelve ARMADA AQUÍ: quien guardó ya la tiene en claro, y pedírsela a la
     // bóveda sería un viaje para que nos devuelva lo que acabamos de sellar.
-    return this.#viewOf(plain)
+    // Con el id del SOBRE: una entrada nueva llega sin id y se lo pone `newEntry` al
+    // sellarla. Con el de `plain`, guardar algo nuevo devolvía una vista sin id.
+    return this.#viewOf({ ...plain, id: sobre.entry.id })
   }
 
   /**

@@ -74,6 +74,8 @@ const MAX_REPLY_BYTES = 768 * 1024
 // Cuántas actas viajan con el aviso a las hermanas: cada una es el acta entera (unos KB), y el
 // frame del proxio corta en 1 MB.
 const SIBLING_ACTAS = 5
+/** Lo más que ocupa el aviso del acta a las hermanas: la trama del proxio es de 1 MB, con margen. */
+const ANNOUNCE_MAX_BYTES = 900 * 1024
 
 /**
  * LA BÓVEDA, la misma en las tres versiones (binario, pestaña y extensión).
@@ -175,7 +177,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       const body = { ...part, by: mine, to, ts: Date.now() }
       const signature = await commKey.sign(body)
       if (!signature) throw new Error('the communication key could not sign')
-      await client.sendSealed([to], { type: MSG.SIBLING_BACKUP, body, signature }, { quiet: true, app: 'vault' })
+      await client.sendSealed([to], { type: MSG.SIBLING_BACKUP, body, signature }, { quiet: true, app: 'vault', pilar: true })
     },
     log
   })
@@ -2497,7 +2499,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     }
     const logSeq = auditSeq; const head = auditPrev
     const tsa = await sealHead(head, { fetchFn: platform.fetch || globalThis.fetch })
-    const notice = notices.add('log-anchor', { logSeq, head, tsa })
+    const notice = notices.add('log-anchor', { vault: await deviceIdOf(master), logSeq, head, tsa })
     // CALLADO: no es nada que hacer, y timbrar cada pocas horas haría sonar el teléfono con un
     // pedido vacío. La app lo lee de la lista de avisos la próxima vez que pregunte.
     const sent = await sendNotice(notice, who, 'the log anchor', { quiet: true })
@@ -2752,12 +2754,18 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   // ----- LA BÓVEDA DE CONTRASEÑAS -----
   //
   // Se monta al final y envuelto: es una pieza opcional y un fallo suyo no puede tumbar
-  // la CA. Solo se levanta cuando el acta autoriza a alguien — sin eso no hay a quién
-  // responder, y crear la llave por si acaso sería crear un secreto que nadie pidió.
+  // la CA.
   //
-  // Y se levanta EN CUANTO pasa, no en el siguiente arranque: conceder el permiso ya es
-  // un acto explícito del dueño, y pedirle además que reinicie la bóveda es de las cosas
-  // que se olvidan y luego parecen un fallo del gestor.
+  // SE LEVANTA SIEMPRE, aunque ningún aparato tenga todavía `passwords` (dueño,
+  // 2026-12-04). Antes solo se levantaba cuando el acta autorizaba a alguien, y entonces un
+  // gestor enlazado sin el permiso preguntaba y NADIE contestaba: la extensión se quedaba
+  // en «Sincronizando…» y «Guardar» se colgaba, sin decir por qué (perfil Crifa). En pie, el
+  // mostrador le contesta `denied` («this device cannot ask for passwords») y el gestor dice
+  // qué permiso falta. Estar en pie no crea nada: la bóveda no tiene llave de contraseñas
+  // (`passwords.js`) y el archivo solo se escribe cuando guarda alguien con permiso.
+  //
+  // Lo que SÍ cambia al levantarlo: pone su `sealing` en el cliente, que es uno para toda la
+  // bóveda. Por eso lo que la bóveda manda a otras bóvedas va con `pilar: true`.
   let passwords = null
   /**
    * EL SELLADO del gestor: la misma cripto de los sobres del ecosistema
@@ -2814,7 +2822,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // EL ALMACÉN LO ATIENDE QUIEN MONTA LA BÓVEDA (la extensión: su worker es el único que
     // escribe sus contraseñas, y dos escritores se pisarían). La política sigue siendo esta.
     if (platform.servePasswords === false) return
-    if (passwords || !passwordDevices().length) return
+    if (passwords) return tellPasswordDevices()
     const { createPasswordDesk } = await import('./passwords.js')
     client.updateConfig({ sealing: passwordSealing })
     passwords = createPasswordDesk({
@@ -2846,7 +2854,17 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       audit,
       log,
     }).start()
-    log(`[vault] passwords: serving ${passwordDevices().length} device(s)`)
+    tellPasswordDevices()
+  }
+  // A cuántos atiende, dicho cuando CAMBIA (dar o quitar el permiso), no en cada pasada.
+  let toldPasswordDevices = -1
+  function tellPasswordDevices () {
+    const n = passwordDevices().length
+    if (n === toldPasswordDevices) return
+    toldPasswordDevices = n
+    // Ni código de enlace ni pegar nada: un gestor entra como cualquier otro aparato.
+    if (n) log(`[vault] passwords: serving ${n} device(s)`)
+    else log('[vault] passwords: no device may ask yet (they get `denied`) · give one the permission with `dotrino-vault caps <ID> +passwords`')
   }
   try {
     // El acta ANTES de mirarla: es ella la que dice si hay a quién responder, y sin
@@ -2856,9 +2874,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       refreshActa().then(startPasswordDesk).catch(() => {})
     }, 5000)
     actaSweeper.unref?.()
-    if (passwordDevices().length) await startPasswordDesk()
-    // Ni código de enlace ni pegar nada: un gestor entra como cualquier otro aparato.
-    else log('[vault] passwords: no device may ask yet · pair one with `dotrino-vault pair --scope passwords`')
+    await startPasswordDesk()
   } catch (e) {
     log(`[vault] passwords: could not start (${e.message}); everything else keeps going`)
   }
@@ -3011,6 +3027,32 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * por las reglas de siempre (`handleAdminEvent` → `adoptActa`, en fila desde identity
    * 0.129.2), así que una vieja se rechaza sola.
    */
+  /**
+   * QUE QUEPA EN UNA TRAMA DEL PROXIO. Va en claro por `sendByPubkey`, que no parte el mensaje,
+   * para que una hermana dormida (la Lambda) lo reciba de la cola sin tener que anunciar antes su
+   * llave de cifrado. El proxio corta la conexión entera con 1009 si una trama pasa de 1 MB, y eso
+   * pasaba cada 5 min: el PC de Seyacat se quedaba 24 s fuera de la red y lo que le pedían sus
+   * aparatos no recibía respuesta (2026-12-05). Se quita primero la cadena de selladoras y luego
+   * las actas más viejas; lo que se quita se dice. Si ni el acta sola cabe, no se manda y se dice.
+   */
+  function fitAnnounce (msg) {
+    const size = (o) => byteLength(JSON.stringify(o))
+    let out = msg
+    if (size(out) > ANNOUNCE_MAX_BYTES && out.sealerChain) {
+      out = { ...out, sealerChain: null }
+      log('[vault] record announce too big for one proxy frame: sent without the sealer chain')
+    }
+    while (size(out) > ANNOUNCE_MAX_BYTES && Array.isArray(out.actas) && out.actas.length) {
+      out = { ...out, actas: out.actas.length > 1 ? out.actas.slice(1) : null }
+      log(`[vault] record announce too big for one proxy frame: sent with ${out.actas?.length || 0} past record(s)`)
+    }
+    if (size(out) > ANNOUNCE_MAX_BYTES) {
+      log(`[vault] record #${msg.acta?.seq ?? '?'} does not fit in one proxy frame (${size(out)} bytes): not announced to the sibling vaults`)
+      return null
+    }
+    return out
+  }
+
   async function announceToSiblings (reason) {
     try {
       const acta = (await identity.profileActa?.().catch(() => null))?.acta || null
@@ -3021,11 +3063,14 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       // que hay detrás —el PC se quedó sin la #75 y la #76 que selló la Nube— y sin ellas no
       // puede poner al día a sus aparatos. Se autentican solas: cada una nombra a la anterior
       // por su hash, y quien las recibe solo acepta las que encajan.
-      const actas = (await identity.recentActas?.(SIBLING_ACTAS).catch(() => null))?.actas || null
+      // `{ count }`: con el número a secas la identidad tomaba su valor por defecto (10).
+      const actas = (await identity.recentActas?.({ count: SIBLING_ACTAS }).catch(() => null))?.actas || null
       // Y la cadena de selladoras: con ella llega aunque le falten las de en medio.
       const sealerChain = (await identity.sealerChain?.().catch(() => null)) || null
+      const msg = fitAnnounce({ type: MSG.ADMIN_EVENT, body: { ev: 'record', reason, ts: Date.now() }, acta, actas, sealerChain })
+      if (!msg) return
       for (const m of siblings) {
-        try { client.sendByPubkey(m.pub, { type: MSG.ADMIN_EVENT, body: { ev: 'record', reason, ts: Date.now() }, acta, actas, sealerChain }, { quiet: true, app: 'vault' }) }
+        try { client.sendByPubkey(m.pub, msg, { quiet: true, app: 'vault' }) }
         catch (e) { log(`[vault] could not send the record to a sibling vault: ${e.message}`) }
       }
       if (siblings.length) log(`[vault] sent record #${acta.seq} to ${siblings.length} sibling vault(s) on ${reason}`)
@@ -3068,7 +3113,11 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
         // SELLADO POR EL PILAR a la llave de cifrado del transporte de la hermana, que ella
         // anunció firmada con su llave de comunicación y el pilar verifica. Si todavía no la
         // ha anunciado (no ha despertado desde que el proxio arrancó), se dice y se espera.
-        try { await client.sendSealed([m.pub], { type: MSG.SIBLING_DRAWERS, body, signature }, { quiet: true, app: 'vault' }); n++ }
+        // `pilar`: el sobre del PILAR, que abre cualquier bóveda con su llave de
+        // transporte. Sin él, con el mostrador de contraseñas en pie (que pone su
+        // `sealing` en el cliente compartido), salía con el sobre del gestor y la otra
+        // bóveda no lo abría: los cajones no llegaban (2026-12-04).
+        try { await client.sendSealed([m.pub], { type: MSG.SIBLING_DRAWERS, body, signature }, { quiet: true, app: 'vault', pilar: true }); n++ }
         catch (e) { log(`[vault] could not send the drawers to a sibling vault (${e.code || 'error'}): ${e.message}`) }
       }
       if (n) log(`[vault] sent the drawers to ${n} sibling vault(s) on ${reason}`)
@@ -4378,6 +4427,15 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // cajón: retirarlas en silencio esconde que alguien las tuvo de más.
     if (r?.dropped) log(`[vault] ${reason}: ${r.dropped} stale wrap(s) dropped (they belonged to members the record no longer names)`)
     if (r?.failed?.length) log(`[vault] ${reason}: ${r.failed.length} drawer(s) could NOT be resealed: ${r.failed.map((f) => f.owner).join(', ')}`)
+    // Y LAS CONTRASEÑAS, en el mismo momento (dueño, 2026-12-05, Crifa: «está abierta la
+    // bóveda, ¿por qué debería cerrarla y abrirla?»). Dar `passwords` a un aparato con la
+    // bóveda abierta no le envolvía la llave de contraseñas hasta el siguiente desbloqueo, y
+    // la extensión decía «this device has no key for the profile password key». El acta se
+    // relee antes: los destinatarios salen de ella, y la copia en caché va hasta 5 s atrás.
+    // Solo si hay a quién envolverle: sin ningún aparato con el permiso no hay nada que
+    // repartir, y estrenar aquí la llave la dejaría envuelta solo a la recuperación.
+    await refreshActa()
+    if (passwordDevices().length) await sealPasswords(k)
     return r
   }
 
@@ -4752,6 +4810,32 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const { exportPasswordEntries } = await import('./passwords.js')
     return exportPasswordEntries({ sealed: await sealedPasswords(), openRecovery: passwordsRecovery(adminKey) })
   }
+  /**
+   * ¿HAY UNA CONTRASEÑA O PASSKEY PARA ESTE SITIO, Y LA TIENEN TODOS LOS APARATOS? Lo que
+   * pide la consola para comprobar que algo se guardó y se repartió (2026-11-23).
+   *
+   * **Solo lee.** No reenvuelve, no convierte, no escribe: si falta una envoltura se DICE, y
+   * se arregla aparte (abrir la bóveda o `rewrapAll`). Bóveda abierta, como el respaldo: la
+   * huella del sitio sale de la llave del perfil, y esa solo la abre la frase.
+   *
+   * De cada entrada sale la vista (título, usuario, sitios), nunca un valor.
+   */
+  async function findPasswords (query, { adminKey } = {}) {
+    needOpen()
+    const { findPasswordEntries } = await import('./passwords.js')
+    const r = await findPasswordEntries({ sealed: await sealedPasswords(), openRecovery: passwordsRecovery(adminKey), query })
+    const who = async (pub) => {
+      const m = (actaCache?.members || []).find((x) => x.pub === pub)
+      return { id: await pubkeyId(pub), label: m?.label || m?.cn || null }
+    }
+    for (const f of r.found) {
+      f.by = f.by ? await who(f.by) : null
+      f.holders = await Promise.all(f.holders.map(who))
+      f.missing = await Promise.all(f.missing.map(who))
+    }
+    return r
+  }
+
   /** Cómo se llama un cajón para quien lo lee: el del aparato, con su ID y su nombre. */
   const drawerLabel = (owner) => {
     if (!owner.startsWith('dev:')) return null
@@ -5246,6 +5330,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     setSecret, deleteSecret, renameSecret, renameDeviceSecret, listSecrets, setSecretVisibility, openSecrets,
     // El respaldo: exportar, ver el plan e importar. Las tres con la bóveda abierta.
     backupDrawers, exportBackup, planBackupImport, importBackup,
+    findPasswords,
     // Sella un `secrets.json` v3 entero. Es el punto de no retorno del despliegue y
     // por eso es una operación con nombre propio, no algo que ocurra de refilón al
     // desbloquear: deja `secrets.json.v3.bak` para poder volver.

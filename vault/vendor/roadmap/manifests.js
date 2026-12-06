@@ -22,7 +22,7 @@ export const MANIFESTS = Object.freeze({
       "env": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/env",
-        "current": "0.121.2",
+        "current": "0.123.4",
         "protocol": 1,
         "requires": {
           "vault": ">=0.118.0"
@@ -31,7 +31,7 @@ export const MANIFESTS = Object.freeze({
       "identity": {
         "repo": "imdotrino/dotrino-identity",
         "npm": "@dotrino/identity",
-        "current": "0.138.0",
+        "current": "0.140.2",
         "protocol": 1,
         "requires": {
           "proxy-client": ">=0.20.0"
@@ -49,14 +49,14 @@ export const MANIFESTS = Object.freeze({
       },
       "messenger": {
         "repo": "imdotrino/dotrino-messenger",
-        "current": "0.8.5",
+        "current": "0.10.3",
         "protocol": 2,
         "requires": {
           "identity": ">=0.117.0",
           "proxy-client": ">=0.45.1",
           "store": ">=0.12.3",
           "proxy": "1.6.1+",
-          "profile": ">=0.21.1"
+          "profile": ">=0.22.2"
         }
       },
       "messenger-android": {
@@ -83,6 +83,17 @@ export const MANIFESTS = Object.freeze({
           "proxy": "1.1.0+"
         }
       },
+      "temp": {
+        "repo": "imdotrino/dotrino-temp",
+        "current": "0.3.0",
+        "protocol": 1,
+        "requires": {
+          "proxy-client": ">=0.49.1",
+          "proxy": "1.6.1+",
+          "identity": ">=0.139.0",
+          "store": ">=0.12.3"
+        }
+      },
       "notes": {
         "repo": "imdotrino/dotrino-notes",
         "current": "0.3.0",
@@ -91,6 +102,16 @@ export const MANIFESTS = Object.freeze({
           "identity": ">=0.138.0",
           "store": ">=0.14.3",
           "topbar": ">=0.17.3"
+        }
+      },
+      "songbook": {
+        "repo": "imdotrino/dotrino-songbook",
+        "current": "0.1.13",
+        "protocol": 1,
+        "requires": {
+          "identity": ">=0.140.1",
+          "store": ">=0.14.3",
+          "topbar": ">=0.19.2"
         }
       },
       "notes-android": {
@@ -128,7 +149,7 @@ export const MANIFESTS = Object.freeze({
       "profile": {
         "repo": "imdotrino/dotrino-profile",
         "npm": "@dotrino/profile",
-        "current": "0.21.2",
+        "current": "0.22.2",
         "protocol": 1,
         "requires": {
           "identity": ">=0.33.0",
@@ -150,7 +171,7 @@ export const MANIFESTS = Object.freeze({
       "proxy-client": {
         "repo": "imdotrino/dotrino-proxy-client",
         "npm": "@dotrino/proxy-client",
-        "current": "0.49.1",
+        "current": "0.51.0",
         "protocol": 2,
         "requires": {
           "identity": ">=0.53.0",
@@ -160,10 +181,10 @@ export const MANIFESTS = Object.freeze({
       "remote-agent": {
         "repo": "imdotrino/dotrino-remote-agent",
         "npm": "@dotrino/remote-agent",
-        "current": "0.37.0",
+        "current": "0.43.0",
         "protocol": 1,
         "requires": {
-          "identity": ">=0.136.0",
+          "identity": ">=0.140.1",
           "vault": ">=0.115.0",
           "proxy-client": ">=0.46.0",
           "vaultd": ">=0.154.0",
@@ -173,7 +194,7 @@ export const MANIFESTS = Object.freeze({
       "tunnel": {
         "repo": "imdotrino/dotrino-tunnel",
         "npm": "@dotrino/tunnel",
-        "current": "0.5.3",
+        "current": "0.5.5",
         "protocol": 2,
         "requires": {
           "identity": ">=0.127.0",
@@ -187,11 +208,11 @@ export const MANIFESTS = Object.freeze({
       "terminal-agent": {
         "repo": "imdotrino/dotrino-terminal",
         "npm": "@dotrino/terminal-agent",
-        "current": "0.55.0",
+        "current": "0.58.4",
         "protocol": 2,
         "requires": {
-          "remote-agent": ">=0.37.0",
-          "identity": ">=0.136.0",
+          "remote-agent": ">=0.41.1",
+          "identity": ">=0.140.1",
           "vault": ">=0.115.0",
           "proxy-client": ">=0.49.0",
           "update": ">=0.9.4",
@@ -201,14 +222,22 @@ export const MANIFESTS = Object.freeze({
       "remote-desktop-agent": {
         "repo": "imdotrino/dotrino-remote-desktop",
         "npm": "@dotrino/remote-desktop-agent",
-        "current": "0.5.0",
+        "current": "0.10.3",
         "protocol": 1,
         "requires": {
-          "remote-agent": ">=0.37.0",
+          "remote-agent": ">=0.40.0",
           "proxy-client": ">=0.49.0",
-          "identity": ">=0.136.0",
+          "identity": ">=0.139.0",
           "vault": ">=0.115.0",
           "update": ">=0.9.4"
+        }
+      },
+      "remote-desktop-desktop": {
+        "repo": "imdotrino/dotrino-remote-desktop",
+        "current": "0.1.0",
+        "protocol": 1,
+        "requires": {
+          "remote-desktop-agent": ">=0.7.0"
         }
       },
       "terminal-ios": {
@@ -221,7 +250,7 @@ export const MANIFESTS = Object.freeze({
       },
       "terminal-android": {
         "repo": "imdotrino/dotrino-terminal",
-        "current": "0.13.8",
+        "current": "0.15.1",
         "protocol": 1,
         "requires": {
           "terminal-agent": ">=0.37.0"
@@ -229,7 +258,7 @@ export const MANIFESTS = Object.freeze({
       },
       "terminal-desktop": {
         "repo": "imdotrino/dotrino-terminal",
-        "current": "0.2.92",
+        "current": "0.2.95",
         "protocol": 1,
         "requires": {
           "terminal-agent": ">=0.37.0"
@@ -251,7 +280,7 @@ export const MANIFESTS = Object.freeze({
       "content": {
         "repo": "imdotrino/dotrino-content",
         "npm": "@dotrino/content",
-        "current": "0.7.3",
+        "current": "0.7.5",
         "protocol": 1,
         "requires": {
           "remote-agent": ">=0.30.0",
@@ -264,7 +293,7 @@ export const MANIFESTS = Object.freeze({
       "sealers": {
         "repo": "imdotrino/dotrino-sealers",
         "npm": "@dotrino/sealers",
-        "current": "0.11.1",
+        "current": "0.11.2",
         "protocol": 1,
         "requires": {
           "remote-agent": ">=0.30.0",
@@ -276,7 +305,7 @@ export const MANIFESTS = Object.freeze({
       "roadmap": {
         "repo": "imdotrino/dotrino-roadmap",
         "npm": "@dotrino/roadmap",
-        "current": "0.4.88",
+        "current": "0.4.96",
         "protocol": 1,
         "requires": {
           "compat": "0.4.0+"
@@ -285,7 +314,7 @@ export const MANIFESTS = Object.freeze({
       "store": {
         "repo": "imdotrino/dotrino-store",
         "npm": "@dotrino/store",
-        "current": "0.14.3",
+        "current": "0.15.0",
         "protocol": 1,
         "requires": {
           "identity": ">=0.91.0",
@@ -302,7 +331,7 @@ export const MANIFESTS = Object.freeze({
       "topbar": {
         "repo": "imdotrino/dotrino-topbar",
         "npm": "@dotrino/topbar",
-        "current": "0.17.3",
+        "current": "0.19.2",
         "protocol": 1,
         "requires": {
           "identity": ">=0.96.1",
@@ -312,7 +341,7 @@ export const MANIFESTS = Object.freeze({
       "vault": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vault",
-        "current": "0.121.2",
+        "current": "0.123.4",
         "protocol": 1,
         "requires": {
           "vaultd": ">=0.105.0",
@@ -321,25 +350,25 @@ export const MANIFESTS = Object.freeze({
           "opaque": ">=0.1.0",
           "compat": ">=0.5.0",
           "roadmap": ">=0.4.26",
-          "passmanager": ">=0.18.6",
+          "passmanager": ">=0.19.1",
           "store": ">=0.13.0"
         }
       },
       "vaultd": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vaultd",
-        "current": "0.193.3",
+        "current": "0.199.6",
         "protocol": 1,
         "requires": {
-          "identity": ">=0.136.0",
+          "identity": ">=0.139.0",
           "proxy-client": ">=0.47.0",
           "store": ">=0.13.0",
-          "passmanager": ">=0.18.6",
+          "passmanager": ">=0.19.1",
           "compat": ">=0.5.0",
           "opaque": ">=0.1.0",
           "roadmap": ">=0.4.58",
           "remote-agent": ">=0.24.0",
-          "update": ">=0.9.0"
+          "update": ">=0.14.0"
         }
       },
       "verifier": {
@@ -354,7 +383,7 @@ export const MANIFESTS = Object.freeze({
       "passmanager": {
         "repo": "imdotrino/dotrino-passmanager",
         "npm": "@dotrino/passmanager",
-        "current": "0.18.6",
+        "current": "0.19.2",
         "protocol": 1,
         "requires": {
           "identity": ">=0.117.2",
@@ -381,7 +410,7 @@ export const MANIFESTS = Object.freeze({
       },
       "passmanager-extension": {
         "repo": "imdotrino/dotrino-passmanager",
-        "current": "0.62.0",
+        "current": "0.64.2",
         "protocol": 1,
         "requires": {
           "identity": ">=0.138.0",
@@ -453,7 +482,7 @@ export const MANIFESTS = Object.freeze({
       "expenses-agent": {
         "repo": "imdotrino/dotrino-expenses-agent",
         "npm": "@dotrino/expenses-agent",
-        "current": "0.2.1",
+        "current": "0.2.2",
         "protocol": 1,
         "requires": {
           "remote-agent": ">=0.30.0",
@@ -472,7 +501,34 @@ export const MANIFESTS = Object.freeze({
       "update": {
         "repo": "imdotrino/dotrino-update",
         "npm": "@dotrino/update",
-        "current": "0.9.4",
+        "current": "0.17.0",
+        "protocol": 1,
+        "requires": {}
+      },
+      "context": {
+        "repo": "imdotrino/dotrino-context",
+        "npm": "@dotrino/context",
+        "current": "0.1.6",
+        "protocol": 1,
+        "requires": {
+          "update": ">=0.12.1"
+        }
+      },
+      "cards": {
+        "repo": "imdotrino/dotrino-cards",
+        "current": "0.1.0",
+        "protocol": 1,
+        "requires": {
+          "identity": ">=0.140.1",
+          "store": ">=0.14.3",
+          "topbar": ">=0.17.3",
+          "cards-engine": ">=0.1.0"
+        }
+      },
+      "cards-engine": {
+        "repo": "imdotrino/dotrino-cards",
+        "npm": "@dotrino/cards",
+        "current": "0.1.1",
         "protocol": 1,
         "requires": {}
       }
@@ -1240,6 +1296,108 @@ export const MANIFESTS = Object.freeze({
         "versions": "0.182.2",
         "why": "al adoptar un acta sellada por otra bóveda no guardaba la anterior en el historial: con dos bóvedas, un aparato atrasado no podía ponerse al día y se quedaba en su acta para siempre (2026-10-27, arreglado en identity 0.131.0/0.132.0, vaultd 0.183.1/0.184.0)",
         "fix": "actualiza la bóveda a 0.184.0 (dotrino-vault update)"
+      },
+      {
+        "product": "remote-agent",
+        "versions": "0.39.2",
+        "why": "un saludo fallido (unauthorized o sin respuesta) dejaba abierto su WebSocket con reconexión automática; el agente de terminal reintenta cada pocos segundos y el 2026-11-17 acumuló 380 conexiones al proxio, agotó las de nginx y nadie más pudo conectarse",
+        "fix": "sube a @dotrino/remote-agent 0.40.1"
+      },
+      {
+        "product": "remote-agent",
+        "versions": "0.40.0",
+        "why": "un saludo fallido (unauthorized o sin respuesta) dejaba abierto su WebSocket con reconexión automática; el agente de terminal reintenta cada pocos segundos y el 2026-11-17 acumuló 380 conexiones al proxio, agotó las de nginx y nadie más pudo conectarse",
+        "fix": "sube a @dotrino/remote-agent 0.40.1"
+      },
+      {
+        "product": "terminal-agent",
+        "versions": "0.54.1",
+        "why": "usa un @dotrino/remote-agent que deja abierto el WebSocket de cada saludo fallido: acumula conexiones al proxio hasta agotarlas (2026-11-17)",
+        "fix": "sube a @dotrino/terminal-agent 0.56.1"
+      },
+      {
+        "product": "terminal-agent",
+        "versions": "0.55.0",
+        "why": "usa un @dotrino/remote-agent que deja abierto el WebSocket de cada saludo fallido: acumula conexiones al proxio hasta agotarlas (2026-11-17)",
+        "fix": "sube a @dotrino/terminal-agent 0.56.1"
+      },
+      {
+        "product": "terminal-agent",
+        "versions": "0.56.0",
+        "why": "usa un @dotrino/remote-agent que deja abierto el WebSocket de cada saludo fallido: acumula conexiones al proxio hasta agotarlas (2026-11-17)",
+        "fix": "sube a @dotrino/terminal-agent 0.56.1"
+      },
+      {
+        "product": "update",
+        "versions": "0.12.0",
+        "why": "verifyNpmPackage buscaba la firma de sigstore con el nombre del tarball del registro y no con el de npm pack: con el espejo como único canal no la encontraba y no instalaba",
+        "fix": "sube a @dotrino/update 0.12.1"
+      },
+      {
+        "product": "content",
+        "versions": "0.7.4",
+        "why": "salió a npm sin su release de GitHub (el espejo falló antes de crearla): sin npm-integrity.json las piezas no pueden verificarla y no se actualizan a ella",
+        "fix": "sube a @dotrino/content 0.7.5"
+      },
+      {
+        "product": "terminal-agent",
+        "versions": "0.56.2",
+        "why": "salió a npm sin su release de GitHub (el espejo falló antes de crearla): sin npm-integrity.json las piezas no pueden verificarla y no se actualizan a ella",
+        "fix": "sube a @dotrino/terminal-agent 0.56.3"
+      },
+      {
+        "product": "tunnel",
+        "versions": "0.5.4",
+        "why": "salió a npm sin su release de GitHub (el espejo falló antes de crearla): sin npm-integrity.json las piezas no pueden verificarla y no se actualizan a ella",
+        "fix": "sube a @dotrino/tunnel 0.5.5"
+      },
+      {
+        "product": "remote-agent",
+        "versions": "0.41.0",
+        "why": "cuenta la maestra de la bóveda como uno de tus aparatos: le escribe un sobre que nadie abre y el proxio lo reparte, por duplicado, a los aparatos con papel",
+        "fix": "sube a @dotrino/remote-agent 0.41.1"
+      },
+      {
+        "product": "terminal-agent",
+        "versions": "0.58.0",
+        "why": "cuenta la maestra de la bóveda como uno de tus aparatos: le escribe un sobre que nadie abre y el proxio lo reparte, por duplicado, a los aparatos con papel (lo trae remote-agent 0.41.0)",
+        "fix": "sube a @dotrino/terminal-agent 0.58.1"
+      },
+      {
+        "product": "profile",
+        "versions": "0.22.0",
+        "why": "ownDevices cuenta la maestra de la bóveda como un aparato (sale un hilo sin nombre en el messenger)",
+        "fix": "sube a @dotrino/profile 0.22.2"
+      },
+      {
+        "product": "profile",
+        "versions": "0.22.1",
+        "why": "ownDevices cuenta la maestra de la bóveda como un aparato (sale un hilo sin nombre en el messenger)",
+        "fix": "sube a @dotrino/profile 0.22.2"
+      },
+      {
+        "product": "identity",
+        "versions": "0.140.0",
+        "why": "en un service worker (la extensión de contraseñas) encKeyId usaba import() dinámico: cada sobre salía sin destinatarios y la bóveda lo descartaba en silencio",
+        "fix": "sube a @dotrino/identity 0.140.1"
+      },
+      {
+        "product": "passmanager-extension",
+        "versions": "0.64.0",
+        "why": "lleva el núcleo de identity 0.140.0: ningún pedido de contraseñas llega a la bóveda (se queda en «esperando a tu bóveda»)",
+        "fix": "sube a la extensión 0.64.1"
+      },
+      {
+        "product": "vaultd",
+        "versions": "0.199.0",
+        "why": "con la ventana vieja del .deb (sin --tray) la lanzaba y relanzaba cada 30 s: la interfaz se abría sola",
+        "fix": "sube a vaultd 0.199.3 (se actualiza sola)"
+      },
+      {
+        "product": "vaultd",
+        "versions": "0.199.1",
+        "why": "el aviso del acta a una bóveda hermana atrasada pasaba de 1 MB: el proxio cerraba la conexión (1009) cada 5 min y nadie llegaba a la bóveda",
+        "fix": "sube a vaultd 0.199.3 (se actualiza sola)"
       }
     ]
   }
