@@ -878,6 +878,29 @@ export function createIdentityCore({ kv: hostKv, peers, makeSync, keyStore: host
          */
         vaultStore({ method, args, wake }: HandlerParams): Promise<any>;
         /**
+         * EL TRANSPORTE DEL PERFIL (`dotrino-proxy-client/docs/transporte-del-perfil.md`): el TURN
+         * y el buzón que la cuenta tiene en su cajón `transport`.
+         *
+         * El cajón se abre AQUÍ, con la llave de cifrado de este aparato, y a la app solo le sale
+         * lo corto: credenciales TURN de 10 min (`ice`), dos URLs firmadas para un objeto nuevo del
+         * buzón (`mailbox`) o qué hay configurado (`status`). Las llaves del cajón no salen del iframe.
+         *
+         * Sin el permiso `transport` en el acta la bóveda no sirve el cajón (`no-transport-permission`).
+         * @param {HandlerParams} params
+         */
+        vaultTransport({ op }?: HandlerParams): Promise<{
+            turn: boolean;
+            mailbox: boolean;
+        } | {
+            iceServers: import("@dotrino/proxy-client").ProfileIceServer[];
+            expires: number;
+        } | {
+            put: string;
+            get: string;
+            key: string;
+            expires: number;
+        }>;
+        /**
          * CONSOLA REMOTA: administrar el perfil desde este dispositivo (ver
          * `dotrino-vault/docs/consola-remota.md`). Requiere que el cert de este aparato
          * lleve `vault:admin`, que **no se recibe al emparejar**: se concede a mano en la

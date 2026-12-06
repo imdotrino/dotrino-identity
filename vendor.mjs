@@ -38,7 +38,9 @@ export const VENDORED = [
     to: 'vault/vendor/vault',
     files: ['index.js', 'enroll.js', 'invite.js', 'protocol.js', 'passwordLogins.js', 'loginClient.js', 'b64.js',
       // LA BÓVEDA ENTERA: el mismo núcleo que el binario (`browser.js` → `core/`).
-      'browser.js', 'procContext.js', 'sealed.js', 'admin.js', 'revocation.js', 'core/'],
+      'browser.js', 'procContext.js', 'sealed.js', 'admin.js', 'revocation.js', 'core/',
+      // ABRIR UN CAJÓN (el de `transport`): lo mismo que usa un servicio, sin Node.
+      'drawer.js'],
     note: [
       'browser.js es la bóveda de esta pestaña: el MISMO núcleo que el binario (core/), con',
       'el disco en IndexedDB. Importa @dotrino/{compat,roadmap,passmanager,store/core} y',
@@ -75,7 +77,7 @@ export const VENDORED = [
     pkg: 'dotrino-proxy-client/package.json',
     from: 'dotrino-proxy-client/src',
     to: 'vault/vendor/proxy-client',
-    files: ['index.js', 'client.js', 'signature.js', 'canonical.js', 'sealing.js', 'encpub.js', 'webrtc.js', 'stats.js', 'stats-log.js', 'parts.js', 'binpack.js', 'errors.js',
+    files: ['index.js', 'client.js', 'signature.js', 'canonical.js', 'sealing.js', 'encpub.js', 'webrtc.js', 'stats.js', 'stats-log.js', 'parts.js', 'binpack.js', 'errors.js', 'profileTransport.js',
       // EL BLUETOOTH (≥ 0.41): client.js importa el gestor y el cable. El adaptador de Linux
       // (bluez.js, dbus.js) no viaja: solo lo carga Node, y la pestaña no puede anunciar.
       'ble/manager.js', 'ble/wire.js'],

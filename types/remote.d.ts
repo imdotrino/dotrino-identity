@@ -154,6 +154,24 @@ export function requestStore({ master, proxy, device, cert, acta, method, args, 
     wake?: boolean;
 }): Promise<any>;
 /**
+ * UN CAJÓN QUE ESTE APARATO PUEDE LEER, tal como lo sirve la bóveda: hoy el de `transport`,
+ * que se reparte por el permiso del mismo nombre (`dotrino-proxy-client/docs/transporte-del-perfil.md`).
+ *
+ * Va por `vault.secrets`, el mismo mostrador que usan los servicios, con `publicOnly`: las
+ * variables del transporte se guardan públicas para que pedirlas no haga sonar el teléfono.
+ * La respuesta se comprueba con el mismo código que en un servicio (`verifyResponder` de
+ * `@dotrino/vault/drawer`). Devuelve el bundle SIN abrir: lo abre quien tiene la llave.
+ * @param {PairingContext & { ns: string, timeoutMs?: number }} args
+ * @returns {Promise<{ sealed: any, acta: any }>}
+ */
+export function requestDrawer({ master, proxy, device, cert, acta, ns, onRevoked, timeoutMs }?: PairingContext & {
+    ns: string;
+    timeoutMs?: number;
+}): Promise<{
+    sealed: any;
+    acta: any;
+}>;
+/**
  * Lista (solo lectura) los dispositivos enrolados en tu vault.
  * @param {PairingContext & { sinceSeq?: number }} args
  */

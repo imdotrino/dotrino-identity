@@ -197,6 +197,10 @@ export class Identity {
    * sin emparejar, `not-paired`; si la bóveda no contesta, `vault-no-reply`.
    */
   vaultStore (method: string, args?: any): Promise<any>
+  /** El TURN y el buzón del cajón `transport` de la bóveda; el cajón no sale del iframe. */
+  vaultTransport (op?: 'status'): Promise<{ turn: boolean, mailbox: boolean }>
+  vaultTransport (op: 'ice'): Promise<{ iceServers: Array<{ urls: string | string[], username?: string, credential?: string }>, expires: number }>
+  vaultTransport (op: 'mailbox'): Promise<{ put: string, get: string, key: string, expires: number }>
   listVaultDevices (): Promise<{ devices: any[]; revoked: any[] }>
   /**
    * Pedidos de aprobación de la cuenta activa (o de otra, con `profile`).

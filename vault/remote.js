@@ -14,7 +14,7 @@
  * `@dotrino/proxy-client` (importado perezosamente; solo se carga al emparejar).
  */
 import { makeDeviceKey, signWithDevice, verifyDeviceSig, makePairingCode, commitCode, keyLabel } from './capabilities.js'
-import { checkVaultReply, accountMismatch } from './acta.js'
+import { checkVaultReply, accountMismatch, sealersOf } from './acta.js'
 import { cleanMachine, browserMachine } from './machine.js'
 import { sendToVault, acceptReply } from './vaultSeal.js'
 
@@ -568,6 +568,40 @@ export async function requestStore ({ master, proxy, device, cert, acta = null, 
   const data = enc ? { op: 'store', method, enc } : { op: 'store', method, args: args || {} }
   const res = await vaultRpc({ master, proxy, device, cert, acta, onRevoked, quiet: !wake, sendType: 'vault.store', okType: 'vault.store.result', data })
   return res.result
+}
+
+/** Lo que tarda en dejar de valer una respuesta de cajón (la misma ventana que los servicios). */
+const DRAWER_FRESH_MS = 5 * 60 * 1000
+
+/**
+ * UN CAJÓN QUE ESTE APARATO PUEDE LEER, tal como lo sirve la bóveda: hoy el de `transport`,
+ * que se reparte por el permiso del mismo nombre (`dotrino-proxy-client/docs/transporte-del-perfil.md`).
+ *
+ * Va por `vault.secrets`, el mismo mostrador que usan los servicios, con `publicOnly`: las
+ * variables del transporte se guardan públicas para que pedirlas no haga sonar el teléfono.
+ * La respuesta se comprueba con el mismo código que en un servicio (`verifyResponder` de
+ * `@dotrino/vault/drawer`). Devuelve el bundle SIN abrir: lo abre quien tiene la llave.
+ * @param {PairingContext & { ns: string, timeoutMs?: number }} args
+ * @returns {Promise<{ sealed: any, acta: any }>}
+ */
+export async function requestDrawer ({ master, proxy, device, cert, acta = null, ns, onRevoked, timeoutMs = 20000 } = /** @type {any} */ ({})) {
+  const { makeEphemeralKey, openSealed } = await import('@dotrino/vault/sealed')
+  const { verifyResponder } = await import('@dotrino/vault/drawer')
+  const eph = await makeEphemeralKey()
+  const res = await vaultRpc({ master, proxy, device, cert, acta, onRevoked, timeoutMs, sendType: 'vault.secrets', okType: 'vault.secrets.result', data: { op: 'secrets', ns, ek: eph.ek, publicOnly: true } })
+  const body = res?.body
+  if (!body || body.op !== 'secrets.result' || body.ns !== ns) throw Object.assign(new Error('malformed drawer reply'), { code: 'drawer-malformed' })
+  if (typeof body.ts !== 'number' || Math.abs(Date.now() - body.ts) > DRAWER_FRESH_MS) throw Object.assign(new Error('stale drawer reply'), { code: 'drawer-stale' })
+  // Se abre ANTES de comprobar la firma: el sobre de fuera va a la efímera recién hecha, y
+  // dentro viaja el acta con la que SÍ se comprueba. Nada se usa antes de verificar.
+  const payload = await openSealed({ privateKey: eph.privateKey, enc: body.enc })
+  await verifyResponder({
+    body, seal: res.seal, acta: payload?.acta, masterPubkey: master,
+    knownSeq: typeof acta?.seq === 'number' ? acta.seq : null,
+    knownSealers: acta ? sealersOf(acta) : null
+  })
+  if (!payload?.sealed) throw Object.assign(new Error('the vault served the drawer without envelopes (it is too old)'), { code: 'drawer-unsealed' })
+  return { sealed: payload.sealed, acta: payload.acta }
 }
 
 /**

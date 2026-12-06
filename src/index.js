@@ -616,6 +616,21 @@ export class Identity {
   }
 
   /**
+   * EL TRANSPORTE DEL PERFIL: el TURN y el buzón del cajón `transport` de tu bóveda
+   * (`dotrino-proxy-client/docs/transporte-del-perfil.md`). El cajón se abre dentro del
+   * iframe y aquí solo sale lo corto:
+   *   · `'status'`  → `{ turn, mailbox }`, qué hay configurado;
+   *   · `'ice'`     → `{ iceServers, expires }`, credenciales TURN de 10 min;
+   *   · `'mailbox'` → `{ put, get, key, expires }`, dos URLs firmadas para un objeto nuevo.
+   * Errores con `code`: `not-paired`, `no-transport-permission`, `no-turn`, `no-mailbox`,
+   * `transport-incomplete`.
+   * @type {IdentityApi['vaultTransport']}
+   */
+  async vaultTransport (op = 'status') {
+    return this._call('vaultTransport', { op }, 30000)
+  }
+
+  /**
    * CONSOLA REMOTA: administra el perfil desde este dispositivo, contra la bóveda
    * (`dotrino-vault/docs/consola-remota.md`). `op`: `pending` · `pair` · `approve` ·
    * `reject` · `revoke` · `audit`.

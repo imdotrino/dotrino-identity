@@ -22,16 +22,16 @@ export const MANIFESTS = Object.freeze({
       "env": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/env",
-        "current": "0.123.4",
+        "current": "0.123.8",
         "protocol": 1,
         "requires": {
-          "vault": ">=0.118.0"
+          "vault": ">=0.123.8"
         }
       },
       "identity": {
         "repo": "imdotrino/dotrino-identity",
         "npm": "@dotrino/identity",
-        "current": "0.140.2",
+        "current": "0.140.4",
         "protocol": 1,
         "requires": {
           "proxy-client": ">=0.20.0"
@@ -341,12 +341,12 @@ export const MANIFESTS = Object.freeze({
       "vault": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vault",
-        "current": "0.123.4",
+        "current": "0.123.8",
         "protocol": 1,
         "requires": {
           "vaultd": ">=0.105.0",
           "proxy-client": ">=0.47.0",
-          "identity": ">=0.136.0",
+          "identity": ">=0.139.0",
           "opaque": ">=0.1.0",
           "compat": ">=0.5.0",
           "roadmap": ">=0.4.26",
@@ -357,7 +357,7 @@ export const MANIFESTS = Object.freeze({
       "vaultd": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vaultd",
-        "current": "0.199.6",
+        "current": "0.199.9",
         "protocol": 1,
         "requires": {
           "identity": ">=0.139.0",
@@ -410,12 +410,12 @@ export const MANIFESTS = Object.freeze({
       },
       "passmanager-extension": {
         "repo": "imdotrino/dotrino-passmanager",
-        "current": "0.64.2",
+        "current": "0.64.4",
         "protocol": 1,
         "requires": {
-          "identity": ">=0.138.0",
+          "identity": ">=0.140.4",
           "proxy-client": ">=0.47.0",
-          "vault": ">=0.120.1",
+          "vault": ">=0.123.7",
           "proxy": "1.1.0+",
           "vaultd": ">=0.160.2"
         }

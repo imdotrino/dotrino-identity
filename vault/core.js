@@ -25,7 +25,7 @@ import { syncPeers, stampOf } from './peerSync.js'
 import { assertionBody, cleanScopes, claimsAllowed, ASSERTION_DEFAULT_TTL_MS, ASSERTION_MAX_TTL_MS } from './assertion.js'
 import { pubkeyId as pubkeyIdOf, signWithDevice, keyLabel } from './capabilities.js'
 import { bufToBase64, base64ToBuf, encryptFor, decryptFrom } from './e2e.js'
-import { enrollDevice as remoteEnroll, requestSign as remoteSign, requestStore as remoteStore, requestDevices as remoteDevices, requestRenew as remoteRenew, requestAdmin as remoteAdmin, requestApproval as remoteApproval, requestRenounce as remoteRenounce, checkMembership as remoteCheck, registerLocalVault } from './remote.js'
+import { enrollDevice as remoteEnroll, requestSign as remoteSign, requestStore as remoteStore, requestDevices as remoteDevices, requestRenew as remoteRenew, requestAdmin as remoteAdmin, requestApproval as remoteApproval, requestRenounce as remoteRenounce, checkMembership as remoteCheck, requestDrawer as remoteDrawer, registerLocalVault } from './remote.js'
 
 /**
  * Almacén clave → texto, síncrono (localStorage, o lo que lo imite en Node y en la app).
@@ -881,6 +881,50 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
    * DEGRADAR: avisar a la app de que la bóveda nos está rechazando, y que sea el usuario
    * quien decida. El borrado real llega por `vault.revoked` firmado (ver `wipeVaultLink`).
    */
+  /**
+   * Los valores del cajón `transport`, abiertos. Se guardan en memoria unos minutos (nunca en
+   * disco): cada credencial TURN no puede costar un viaje a la bóveda.
+   */
+  let transportCache = /** @type {{ vars: Record<string, string>, at: number, master: string } | null} */ (null)
+  const TRANSPORT_CACHE_MS = 5 * 60 * 1000
+  async function transportVars () {
+    const v = loadVaultCert(); const device = loadVaultDevice()
+    if (!v?.cert || !device) throw Object.assign(new Error('this device is not paired with a vault'), { code: 'not-paired' })
+    // Por cuenta: cambiar de cuenta no puede devolver el cajón de la anterior.
+    if (transportCache && transportCache.master === v.master && Date.now() - transportCache.at < TRANSPORT_CACHE_MS) return transportCache.vars
+    maybeRenewVaultCert()
+    const ask = () => {
+      const now = loadVaultCert()
+      return remoteDrawer({ acta: loadActa(), master: v.master, proxy: v.proxy, device, cert: now?.cert || v.cert, ns: 'transport', onRevoked: wipeVaultLink })
+    }
+    let got
+    try {
+      try { got = await ask() } catch (e) {
+        // EL PAPEL SE QUEDÓ ATRÁS DEL ACTA: el permiso se dio después de emparejar y el papel no
+        // lleva el scope del cajón. Se pone al día el acta (la lista la trae), se pide papel
+        // nuevo UNA vez y se vuelve a preguntar. Lo mismo que hace un servicio (`fetchSecrets`).
+        if (!/unauthorized: scope/.test(String(/** @type {any} */ (e)?.message || ''))) throw e
+        await handlers.listVaultDevices().catch(() => null)
+        if (!(await renovarCert().catch(() => null))) throw e
+        got = await ask()
+      }
+    } catch (e) {
+      const err = /** @type {any} */ (e)
+      if (/unauthorized/.test(String(err?.message || ''))) {
+        throw Object.assign(new Error(`this device does not have the transport permission: give it in the vault (${String(err.message)})`), { code: 'no-transport-permission' })
+      }
+      return handleVaultError(e)
+    }
+    const { openDrawer } = await import('@dotrino/vault/drawer')
+    const acta = loadActa()
+    const vars = await openDrawer(got.sealed, {
+      openWrap: (/** @type {any} */ wrap) => Content.openWrap({ wrap, myEncPrivateKey: encKeypair.privateKey }),
+      acta: got.acta, masterPubkey: v.master, sealers: acta ? Acta.sealersOf(acta) : null, ns: 'transport'
+    })
+    transportCache = { vars, at: Date.now(), master: v.master }
+    return vars
+  }
+
   /** @param {any} e @returns {never} */
   const handleVaultError = (e) => {
     if (e && /\brevoked\b/.test(e.message || '')) emitVault({ phase: 'rejected', reason: e.message })
@@ -3683,6 +3727,30 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
           envelope: res.__enc, keyring: loadActa()?.keyring, myPub: publickeyJwkStr, myEncPrivateKey: encKeypair.privateKey
         }))
       } catch (e) { return handleVaultError(e) }
+    },
+
+    /**
+     * EL TRANSPORTE DEL PERFIL (`dotrino-proxy-client/docs/transporte-del-perfil.md`): el TURN
+     * y el buzón que la cuenta tiene en su cajón `transport`.
+     *
+     * El cajón se abre AQUÍ, con la llave de cifrado de este aparato, y a la app solo le sale
+     * lo corto: credenciales TURN de 10 min (`ice`), dos URLs firmadas para un objeto nuevo del
+     * buzón (`mailbox`) o qué hay configurado (`status`). Las llaves del cajón no salen del iframe.
+     *
+     * Sin el permiso `transport` en el acta la bóveda no sirve el cajón (`no-transport-permission`).
+     * @param {HandlerParams} params
+     */
+    async vaultTransport ({ op = 'status' } = {}) {
+      if (!['status', 'ice', 'mailbox'].includes(op)) throw Object.assign(new Error(`vaultTransport: unknown op "${op}" (status, ice or mailbox)`), { code: 'bad-op' })
+      const PT = await import('@dotrino/proxy-client')
+      const vars = await transportVars()
+      if (op === 'status') return PT.transportStatus(vars)
+      if (op === 'ice') {
+        const device = loadVaultDevice()
+        const who = device ? await pubkeyIdOf(device.publickey).catch(() => 'device') : 'device'
+        return PT.iceServersFrom(vars, { who })
+      }
+      return PT.mailboxUrlsFrom(vars)
     },
 
     /**
