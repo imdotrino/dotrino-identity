@@ -34,7 +34,7 @@ function fakeClient (encPubs, { actas = [] } = {}) {
 const acta = (members, seq = 3) => ({ profileId: 'P', seq, members })
 const payload = { type: 'vault.secrets', data: { op: 'secrets', ns: 'mi-cajon', machine: 'Portatil-XYZ', rek: 'R' }, signature: 's', cert: {} }
 
-test('la petición entera va sellada, un sobre por bóveda, enrutada a la cuenta', async () => {
+test('la petición entera va sellada, un sobre por bóveda, cada uno a la llave de SU bóveda', async () => {
   const a = await encKeypair(); const b = await encKeypair()
   const c = fakeClient({ A: a.encPub, B: b.encPub })
   const r = await sendToVault(c, { dest: 'MASTER', acta: acta([{ pub: 'A', cn: 'vault' }, { pub: 'B', cn: 'vault' }, { pub: 'PHONE', caps: ['sign'] }]), payload, quiet: true })
@@ -42,7 +42,9 @@ test('la petición entera va sellada, un sobre por bóveda, enrutada a la cuenta
   assert.equal(c.wire.length, 2)
   const cable = JSON.stringify(c.wire)
   for (const plain of ['vault.secrets', 'mi-cajon', 'Portatil-XYZ', '"rek"']) assert.ok(!cable.includes(plain), `nada en claro: ${plain}`)
-  assert.ok(c.wire.every((w) => w.to[0] === 'MASTER' && w.opts.quiet === true))
+  // A la llave de cada bóveda, no a `dest`: la maestra de una hermana no la escucha nadie en el proxio.
+  assert.deepEqual(c.wire.map((w) => w.to[0]), ['A', 'B'])
+  assert.ok(c.wire.every((w) => w.opts.quiet === true))
   assert.deepEqual(JSON.parse(await openWrap({ wrap: c.wire[0].message.sealed, myEncPrivateKey: a.privateKey })), payload)
   assert.deepEqual(JSON.parse(await openWrap({ wrap: c.wire[1].message.sealed, myEncPrivateKey: b.privateKey })), payload)
 })

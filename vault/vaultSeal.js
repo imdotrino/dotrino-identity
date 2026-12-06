@@ -103,14 +103,21 @@ export async function sendToVault (client, { dest, to = null, acta = null, paylo
   // esconderle nada, y ahí la bóveda no tiene llave de cifrado que anunciar.
   if (client?.local) { client.sendByPubkey(dest, payload, opts); return { sealed: 0, why: 'local' } }
   const keys = to ? [to] : vaultKeysOf(await latestActa(client, acta))
-  const encPubs = []
+  /** @type {{ key: string, peerEncPub: string }[]} */
+  const sealed = []
   let lastError = null
   for (const k of keys) {
-    try { encPubs.push(await client.encPubOf(k)) } catch (e) { lastError = e }
+    try { sealed.push({ key: k, peerEncPub: await client.encPubOf(k) }) } catch (e) { lastError = e }
   }
-  if (encPubs.length) {
-    for (const peerEncPub of encPubs) await client.sendSealed([dest], payload, { peerEncPub, ...opts })
-    return { sealed: encPubs.length }
+  // CADA SOBRE A LA LLAVE DE SU BÓVEDA, no todos a `dest`. `dest` es la maestra de la bóveda que
+  // firmó el papel, y una bóveda se ata en el proxio con su llave de comunicación y con el
+  // `profileId` (la maestra de la PRIMERA): la maestra de una hermana no la escucha nadie. Un
+  // aparato con el papel renovado por una hermana (la Nube, otra máquina) mandaba todo a una
+  // dirección muerta y la cuenta no contestaba con las bóvedas encendidas (la tableta de
+  // Seyacat, 2026-12-05). Regla del dueño: contesta la bóveda que esté encendida.
+  if (sealed.length) {
+    for (const { key, peerEncPub } of sealed) await client.sendSealed([key], payload, { peerEncPub, ...opts })
+    return { sealed: sealed.length }
   }
   const why = keys.length ? (/** @type {{ code?: string } | null} */ (lastError)?.code || 'no-encpub') : 'no-vault-key'
   if (!plainAllowed(now)) {
