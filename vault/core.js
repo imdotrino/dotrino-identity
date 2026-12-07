@@ -911,7 +911,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     } catch (e) {
       const err = /** @type {any} */ (e)
       if (/unauthorized/.test(String(err?.message || ''))) {
-        throw Object.assign(new Error(`this device does not have the transport permission: give it in the vault (${String(err.message)})`), { code: 'no-transport-permission' })
+        throw Object.assign(new Error(`the vault did not give this device the transport drawer: it serves it to every device of the account from vaultd 0.202.0 (${String(err.message)})`), { code: 'no-transport-permission' })
       }
       return handleVaultError(e)
     }

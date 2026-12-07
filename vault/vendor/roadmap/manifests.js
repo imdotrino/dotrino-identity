@@ -131,6 +131,22 @@ export const MANIFESTS = Object.freeze({
           "songbook": ">=0.1.14"
         }
       },
+      "songbook-android": {
+        "repo": "imdotrino/dotrino-songbook",
+        "current": "0.1.13",
+        "protocol": 1,
+        "requires": {
+          "proxy": "1.1.0+"
+        }
+      },
+      "songbook-ios": {
+        "repo": "imdotrino/dotrino-songbook",
+        "current": "0.1.13",
+        "protocol": 1,
+        "requires": {
+          "proxy": "1.1.0+"
+        }
+      },
       "notes-android": {
         "repo": "imdotrino/dotrino-notes",
         "current": "0.3.0",
