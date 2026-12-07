@@ -305,7 +305,7 @@ testR('una renuncia sin sellar ya quita el permiso en TODOS los mostradores', as
   assertR.equal(canR(acta, tel.pub, 'admin', sueltas), false)
   assertR.equal(canScopeR(acta, tel.pub, 'vault:admin', sueltas), false, 'el mostrador por scope tampoco')
   assertR.equal(canSignR(acta, tel.pub, null, sueltas), false, 'ni el de firmar')
-  assertR.deepEqual(scopesR(acta, tel.pub, sueltas), [], 'y no le queda ni un scope que renovar')
+  assertR.deepEqual(scopesR(acta, tel.pub, sueltas), ['vault:secrets:transport'], 'solo le queda el cajón del transporte, que no es un permiso y va a todo aparato')
 
   // Y el acta sin tocar sigue diciendo que sí: lo que cambia es quien la lee CON la
   // renuncia en la mano. Absorberla es lo que lo hace permanente.

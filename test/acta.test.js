@@ -147,7 +147,7 @@ test('renuncia: unilateral, solo quita, y no la puede falsificar otro', async ()
   // listan a mano —y no como `CAPS.filter(...)`— para que añadir o quitar un permiso ponga
   // esta prueba en rojo: que la lista cambie sin que nadie lo mire es justo lo que no se quiere.
   assert.deepEqual(effectiveCaps(dos, b.pub, [r]),
-    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'transport', 'unattended'],
+    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'unattended'],
     'se honra sin tocar el acta')
 
   // Falsificada por otro miembro: no vale.
@@ -157,7 +157,7 @@ test('renuncia: unilateral, solo quita, y no la puede falsificar otro', async ()
   // El master la absorbe: queda en el acta y el seq avanza.
   const tres = await step(dos, [{ op: 'renounce', record: r }], a)
   assert.deepEqual(effectiveCaps(tres, b.pub),
-    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'transport', 'unattended'])
+    ['admin', 'approve', 'desktop', 'passwords', 'read', 'replica', 'sealer', 'store', 'terminal', 'unattended'])
   assert.equal(tres.renounced.length, 1)
 })
 
@@ -225,14 +225,14 @@ test('CN: un miembro con cajón abre SU cajón; lo demás son permisos que se le
   assert.equal(memberCanReadSecrets(dos, proxy.pub, 'proxy'), true)
   assert.equal(memberCanReadSecrets(dos, proxy.pub, 'geo'), false, 'no ve el cajón de otro')
   assert.equal(memberCanReadSecrets(dos, a.pub, 'proxy'), false, 'un dispositivo no tiene cajón')
-  assert.deepEqual(memberScopes(dos, proxy.pub), ['vault:secrets:proxy'])
+  assert.deepEqual(memberScopes(dos, proxy.pub), ['vault:secrets:proxy', 'vault:secrets:transport'], 'su cajón y el del transporte, que va a todos')
 
   // PERMISOS, no tipos (2026-08-22): el cajón no recorta lo demás. Un miembro con CN puede
   // llevar además capacidades de aparato — al admitirlo o después —, y siguen siendo
   // exactamente las que se le dieron, ni una más.
   const tres = await step(dos, [{ op: 'caps', pub: proxy.pub, caps: ['sign'] }], a)
   assert.deepEqual([...effectiveCaps(tres, proxy.pub)].sort(), ['sign'])
-  assert.deepEqual([...memberScopes(tres, proxy.pub)].sort(), ['vault:secrets:proxy', 'vault:sign'])
+  assert.deepEqual([...memberScopes(tres, proxy.pub)].sort(), ['vault:secrets:proxy', 'vault:secrets:transport', 'vault:sign'])
   assert.equal(memberCanReadSecrets(tres, proxy.pub, 'geo'), false, 'firmar no le abre otros cajones')
 
   const bot = await key()
@@ -264,10 +264,10 @@ test('CN: un acta vieja con `secrets` se sigue leyendo, y la palabra no cuenta',
   assert.equal(v.ok, true, v.reason)
   assert.deepEqual(effectiveCaps(vieja, x.pub), [])
   assert.equal(memberCanReadSecrets(vieja, x.pub, 'proxy'), true)
-  assert.deepEqual(memberScopes(vieja, x.pub), ['vault:secrets:proxy'])
+  assert.deepEqual(memberScopes(vieja, x.pub), ['vault:secrets:proxy', 'vault:secrets:transport'])
   // Sin CN no hay cajón, diga lo que diga la lista.
   assert.equal(memberCanReadSecrets(vieja, sinCn.pub, 'proxy'), false)
-  assert.deepEqual(memberScopes(vieja, sinCn.pub), ['vault:sign'])
+  assert.deepEqual(memberScopes(vieja, sinCn.pub), ['vault:secrets:transport', 'vault:sign'])
 })
 
 /**
@@ -688,22 +688,26 @@ test('terminal y desktop: permisos de aparato, y sign no los implica', async () 
   assert.equal(memberCan(acta, pc.pub, 'desktop'), false)
 })
 
-test('transport: el cajón `transport` lo lee quien tiene el permiso, y nadie más por eso', async () => {
-  const a = await key(); const b = await key(); const c = await key(); const s = await key()
+test('transport: el cajón `transport` lo lee todo aparato de la cuenta, sin permiso (y la llave de la bóveda no)', async () => {
+  const a = await key(); const b = await key(); const c = await key(); const s = await key(); const v = await key()
   const g = await sealActa({ acta: genesisActa({ pub: a.pub }), privateJwk: a.privateJwk })
   const acta = await step(g, [
+    // Un acta del 2026-12-06 puede traer el permiso viejo: se ignora y no cambia nada.
     { op: 'admit', member: { pub: b.pub, caps: ['sign', 'transport'] } },
     { op: 'admit', member: { pub: c.pub, caps: ['sign'] } },
-    { op: 'admit', member: { pub: s.pub, cn: 'proxy', caps: [] } }
+    { op: 'admit', member: { pub: s.pub, cn: 'proxy', caps: [] } },
+    { op: 'admit', member: { pub: v.pub, cn: 'vault', caps: ['sign'] } }
   ], a)
-  assert.equal(memberCanReadSecrets(acta, b.pub, 'transport'), true, 'con el permiso')
-  assert.equal(memberCanReadSecrets(acta, c.pub, 'transport'), false, 'sin el permiso')
-  assert.equal(memberCanReadSecrets(acta, s.pub, 'transport'), false, 'un servicio de otro cajón')
-  // El permiso abre ESE cajón y ningún otro.
-  assert.equal(memberCanReadSecrets(acta, b.pub, 'proxy'), false)
-  assert.ok(memberScopes(acta, b.pub).includes('vault:secrets:transport'))
-  assert.equal(capScope('transport'), 'vault:secrets:transport')
-  // Renunciar al permiso lo quita.
-  const r = await makeRenounce({ member: b.pub, caps: ['transport'], privateJwk: b.privateJwk })
-  assert.equal(memberCanReadSecrets(acta, b.pub, 'transport', [r]), false)
+  assert.equal(memberCanReadSecrets(acta, b.pub, 'transport'), true)
+  assert.equal(memberCanReadSecrets(acta, c.pub, 'transport'), true, 'sin permiso, igual')
+  assert.equal(memberCanReadSecrets(acta, s.pub, 'transport'), true, 'un servicio también es de la cuenta')
+  assert.equal(memberCanReadSecrets(acta, v.pub, 'transport'), false, 'la llave de comunicación de la bóveda no recibe cajones')
+  assert.equal(memberCan(acta, b.pub, 'transport'), false, 'ya no es un permiso')
+  // Abre ESE cajón y ningún otro.
+  assert.equal(memberCanReadSecrets(acta, c.pub, 'proxy'), false)
+  assert.ok(memberScopes(acta, c.pub).includes('vault:secrets:transport'))
+  assert.ok(memberScopes(acta, s.pub).includes('vault:secrets:proxy'))
+  assert.ok(memberScopes(acta, s.pub).includes('vault:secrets:transport'))
+  assert.ok(!memberScopes(acta, v.pub).includes('vault:secrets:transport'))
+  assert.equal(capScope('transport'), null)
 })
