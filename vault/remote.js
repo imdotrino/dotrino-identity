@@ -473,9 +473,22 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
     try { await identifyAsDevice(client, device, { cert, acta }) } catch (_) { /* sin identify seguimos: solo perdemos la cola */ }
     const signed = { ...data, rek: rk.encPub, publickey: device.publickey, ts: Date.now(), ...(cleanMachine(device.machine) ? { machine: cleanMachine(device.machine) } : {}) }
     const { signature } = await signWithDevice({ privateJwk: device.privateJwk, privateKey: device.privateKey, publickey: device.publickey, sign: device.sign, data: signed })
+    // UN «NO» DE UNA BÓVEDA NO ES EL DE LA CUENTA (2026-12-07). La petición va a TODAS las
+    // bóvedas del acta, y una atrasada contesta «stale-record» a un papel más nuevo que su acta
+    // mientras la que está al día contesta bien. Tomar el primer error como definitivo dejaba a
+    // la terminal de Seyacat sin el cajón `transport` porque la Lambda iba en la #85 y el PC en
+    // la #89. Ahora un error solo cierra la petición cuando han fallado todas a las que se
+    // escribió; si al vencer el plazo hubo alguno, se rechaza con ese y no con «no contesta».
+    /** @type {number | null} */
+    let expected = null
+    /** @type {any[]} */
+    const errors = []
+    /** @type {(e: any) => void} */
+    let fail = () => {}
     const pending = new Promise((resolve, reject) => {
       /** @type {ReturnType<typeof setTimeout> | undefined} */
       let graceTimer
+      fail = (e) => { cleanup(); reject(e) }
       const off = client.on('message', (_f, p, meta) => {
         if (!p || typeof p !== 'object') return
         if (p.type === MSG.REVOKED) {
@@ -497,15 +510,21 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
             graceTimer = setTimeout(() => { cleanup(); reject(vaultError(p)) }, REVOKE_GRACE_MS)
             return
           }
-          cleanup(); reject(vaultError(p))
+          errors.push(p)
+          if (expected !== null && errors.length >= expected) { cleanup(); reject(vaultError(p)) }
         }
       })
-      const t = setTimeout(() => { cleanup(); reject(Object.assign(new Error('the vault did not reply (is it running?)'), { code: 'vault-no-reply' })) }, timeoutMs)
+      const t = setTimeout(() => {
+        cleanup()
+        reject(errors.length ? vaultError(errors[errors.length - 1]) : Object.assign(new Error('the vault did not reply (is it running?)'), { code: 'vault-no-reply' }))
+      }, timeoutMs)
       const cleanup = () => { off(); clearTimeout(t); clearTimeout(graceTimer) }
     })
     // `quiet`: no despierta a una bóveda dormida (la Nube); si duerme, lo recibe al despertar.
     // SELLADA a cada bóveda de la cuenta: fuera del sobre solo queda a quién va.
-    await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet, warn: warnOnce })
+    const sent = await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet, warn: warnOnce })
+    expected = Math.max(1, sent?.sealed || 1)
+    if (errors.length >= expected) fail(vaultError(errors[errors.length - 1]))
     return await pending
   } finally { try { client.close() } catch (_) {} }
 }
