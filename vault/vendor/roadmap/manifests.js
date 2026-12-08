@@ -22,7 +22,7 @@ export const MANIFESTS = Object.freeze({
       "env": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/env",
-        "current": "0.126.0",
+        "current": "0.127.2",
         "protocol": 1,
         "requires": {
           "vault": ">=0.125.0"
@@ -31,7 +31,7 @@ export const MANIFESTS = Object.freeze({
       "identity": {
         "repo": "imdotrino/dotrino-identity",
         "npm": "@dotrino/identity",
-        "current": "0.144.1",
+        "current": "0.145.0",
         "protocol": 1,
         "requires": {
           "proxy-client": ">=0.20.0"
@@ -117,7 +117,7 @@ export const MANIFESTS = Object.freeze({
       },
       "songbook": {
         "repo": "imdotrino/dotrino-songbook",
-        "current": "0.1.23",
+        "current": "0.1.25",
         "protocol": 1,
         "requires": {
           "identity": ">=0.144.1",
@@ -217,12 +217,12 @@ export const MANIFESTS = Object.freeze({
       "remote-agent": {
         "repo": "imdotrino/dotrino-remote-agent",
         "npm": "@dotrino/remote-agent",
-        "current": "0.49.0",
+        "current": "0.50.0",
         "protocol": 1,
         "requires": {
-          "identity": ">=0.140.1",
+          "identity": ">=0.145.0",
           "vault": ">=0.124.0",
-          "proxy-client": ">=0.56.0",
+          "proxy-client": ">=0.57.0",
           "vaultd": ">=0.154.0",
           "compat": ">=0.5.0"
         }
@@ -378,11 +378,11 @@ export const MANIFESTS = Object.freeze({
       "vault": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vault",
-        "current": "0.126.0",
+        "current": "0.127.2",
         "protocol": 1,
         "requires": {
           "vaultd": ">=0.105.0",
-          "proxy-client": ">=0.47.0",
+          "proxy-client": ">=0.53.0",
           "identity": ">=0.144.0",
           "opaque": ">=0.1.0",
           "compat": ">=0.5.0",
@@ -394,11 +394,11 @@ export const MANIFESTS = Object.freeze({
       "vaultd": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vaultd",
-        "current": "0.203.0",
+        "current": "0.204.2",
         "protocol": 1,
         "requires": {
           "identity": ">=0.144.0",
-          "proxy-client": ">=0.47.0",
+          "proxy-client": ">=0.57.0",
           "store": ">=0.13.0",
           "passmanager": ">=0.19.1",
           "compat": ">=0.5.0",
@@ -1454,6 +1454,42 @@ export const MANIFESTS = Object.freeze({
         "versions": "0.143.0",
         "why": "importa @dotrino/vault/drawer y @dotrino/vault/sealed por su nombre en vault/core.js y vault/remote.js, que las apps empaquetan sin @dotrino/vault: el build de la app se cae (Vite/esbuild no lo resuelven)",
         "fix": "sube a @dotrino/identity 0.143.1"
+      },
+      {
+        "product": "vaultd",
+        "versions": "0.202.0",
+        "why": "con el proxio 1.12.0 (tope de ~832 KB por mensaje) el aviso del acta a las otras bóvedas de la cuenta (hasta 900 KB) se pierde sin error: una bóveda hermana se queda en un acta vieja y niega con «stale-record» los papeles nuevos (el cajón transport, la renovación)",
+        "fix": "sube a vaultd 0.204.2"
+      },
+      {
+        "product": "vaultd",
+        "versions": "0.203.0",
+        "why": "con el proxio 1.12.0 (tope de ~832 KB por mensaje) el aviso del acta a las otras bóvedas de la cuenta (hasta 900 KB) se pierde sin error: una bóveda hermana se queda en un acta vieja y niega con «stale-record» los papeles nuevos (el cajón transport, la renovación)",
+        "fix": "sube a vaultd 0.204.2"
+      },
+      {
+        "product": "vault",
+        "versions": "0.125.0",
+        "why": "con el proxio 1.12.0 (tope de ~832 KB por mensaje) el aviso del acta a las otras bóvedas de la cuenta (hasta 900 KB) se pierde sin error: una bóveda hermana se queda en un acta vieja y niega con «stale-record» los papeles nuevos (el cajón transport, la renovación)",
+        "fix": "sube a @dotrino/vault 0.127.2"
+      },
+      {
+        "product": "vault",
+        "versions": "0.126.0",
+        "why": "con el proxio 1.12.0 (tope de ~832 KB por mensaje) el aviso del acta a las otras bóvedas de la cuenta (hasta 900 KB) se pierde sin error: una bóveda hermana se queda en un acta vieja y niega con «stale-record» los papeles nuevos (el cajón transport, la renovación)",
+        "fix": "sube a @dotrino/vault 0.127.2"
+      },
+      {
+        "product": "vaultd",
+        "versions": "0.204.1",
+        "why": "la puerta tira sin avisar el aviso de acta de una selladora que el acta propia no conoce: una bóveda atrasada en la que cambió quién sella no se pone al día y niega con «stale-record» los papeles nuevos",
+        "fix": "sube a vaultd 0.204.2"
+      },
+      {
+        "product": "vault",
+        "versions": "0.127.1",
+        "why": "la puerta tira sin avisar el aviso de acta de una selladora que el acta propia no conoce: una bóveda atrasada en la que cambió quién sella no se pone al día y niega con «stale-record» los papeles nuevos",
+        "fix": "sube a @dotrino/vault 0.127.2"
       }
     ]
   }
