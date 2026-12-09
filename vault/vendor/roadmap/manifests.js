@@ -22,7 +22,7 @@ export const MANIFESTS = Object.freeze({
       "env": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/env",
-        "current": "0.127.2",
+        "current": "0.128.1",
         "protocol": 1,
         "requires": {
           "vault": ">=0.125.0"
@@ -31,7 +31,7 @@ export const MANIFESTS = Object.freeze({
       "identity": {
         "repo": "imdotrino/dotrino-identity",
         "npm": "@dotrino/identity",
-        "current": "0.145.0",
+        "current": "0.145.1",
         "protocol": 1,
         "requires": {
           "proxy-client": ">=0.20.0"
@@ -49,7 +49,7 @@ export const MANIFESTS = Object.freeze({
       },
       "messenger": {
         "repo": "imdotrino/dotrino-messenger",
-        "current": "0.12.3",
+        "current": "0.13.0",
         "protocol": 2,
         "requires": {
           "identity": ">=0.144.1",
@@ -79,7 +79,7 @@ export const MANIFESTS = Object.freeze({
       },
       "native": {
         "repo": "imdotrino/dotrino-native",
-        "current": "0.62.0",
+        "current": "0.63.0",
         "protocol": 1,
         "requires": {
           "vaultd": ">=0.200.0",
@@ -207,7 +207,7 @@ export const MANIFESTS = Object.freeze({
       "proxy-client": {
         "repo": "imdotrino/dotrino-proxy-client",
         "npm": "@dotrino/proxy-client",
-        "current": "0.57.0",
+        "current": "0.58.0",
         "protocol": 2,
         "requires": {
           "identity": ">=0.53.0",
@@ -217,7 +217,7 @@ export const MANIFESTS = Object.freeze({
       "remote-agent": {
         "repo": "imdotrino/dotrino-remote-agent",
         "npm": "@dotrino/remote-agent",
-        "current": "0.50.0",
+        "current": "0.51.1",
         "protocol": 1,
         "requires": {
           "identity": ">=0.145.0",
@@ -244,13 +244,13 @@ export const MANIFESTS = Object.freeze({
       "terminal-agent": {
         "repo": "imdotrino/dotrino-terminal",
         "npm": "@dotrino/terminal-agent",
-        "current": "0.62.0",
+        "current": "0.64.1",
         "protocol": 2,
         "requires": {
-          "remote-agent": ">=0.49.0",
-          "identity": ">=0.140.1",
-          "vault": ">=0.115.0",
-          "proxy-client": ">=0.56.0",
+          "remote-agent": ">=0.50.0",
+          "identity": ">=0.145.0",
+          "vault": ">=0.127.2",
+          "proxy-client": ">=0.58.0",
           "update": ">=0.9.4",
           "vaultd": ">=0.142.0"
         }
@@ -329,7 +329,7 @@ export const MANIFESTS = Object.freeze({
       "sealers": {
         "repo": "imdotrino/dotrino-sealers",
         "npm": "@dotrino/sealers",
-        "current": "0.12.0",
+        "current": "0.13.0",
         "protocol": 1,
         "requires": {
           "remote-agent": ">=0.45.0",
@@ -351,7 +351,7 @@ export const MANIFESTS = Object.freeze({
       "store": {
         "repo": "imdotrino/dotrino-store",
         "npm": "@dotrino/store",
-        "current": "0.15.0",
+        "current": "0.15.1",
         "protocol": 1,
         "requires": {
           "identity": ">=0.91.0",
@@ -378,7 +378,7 @@ export const MANIFESTS = Object.freeze({
       "vault": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vault",
-        "current": "0.127.2",
+        "current": "0.128.1",
         "protocol": 1,
         "requires": {
           "vaultd": ">=0.105.0",
@@ -394,7 +394,7 @@ export const MANIFESTS = Object.freeze({
       "vaultd": {
         "repo": "imdotrino/dotrino-vault",
         "npm": "@dotrino/vaultd",
-        "current": "0.204.2",
+        "current": "0.205.1",
         "protocol": 1,
         "requires": {
           "identity": ">=0.144.0",
@@ -572,6 +572,12 @@ export const MANIFESTS = Object.freeze({
       }
     },
     "broken": [
+      {
+        "product": "store",
+        "versions": "0.15.0",
+        "why": "las tandas de sincronización con la bóveda (350 KB) crecen ×16/9 al salir y pasan de los 512 K caracteres que lleva el proxio desde 1.12.0: lo grande y los trozos de archivo no llegaban nunca a la bóveda",
+        "fix": "sube a @dotrino/store 0.15.1"
+      },
       {
         "product": "remote-agent",
         "versions": "0.23.1",

@@ -437,7 +437,11 @@ async function clientFor (proxy, master, { myEncPrivateKey = null } = {}) {
   const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
   // `myEncPrivateKey` SIN `myEncPub`: abre la respuesta sellada a la llave de un solo uso de
   // esta llamada, y no anuncia nada — anunciarla pisaría la llave de cifrado del aparato.
-  const client = new WebSocketProxyClient({ url: proxy, enableWebRTC: false, autoReconnect: false, ...(myEncPrivateKey ? { myEncPrivateKey } : {}) })
+  // `inbox: false`: es una CONSULTA. Se identifica con la llave del aparato, pero no es donde
+  // ese aparato recibe; sin esto el proxio le entregaba (y le vaciaba de la cola) lo que iba a
+  // la app del aparato, y se perdía (smoke:messenger-ladder, 2026-12-09). La bóveda le contesta
+  // a su token, que le llega igual.
+  const client = new WebSocketProxyClient({ url: proxy, enableWebRTC: false, autoReconnect: false, inbox: false, ...(myEncPrivateKey ? { myEncPrivateKey } : {}) })
   await client.connect()
   return client
 }

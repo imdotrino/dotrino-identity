@@ -1520,7 +1520,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
       const { closeLogin } = await import(/* @vite-ignore */ `${PILAR_VAULT}/login-client`)
       const { vaultChannel } = await import(/* @vite-ignore */ `${PILAR_VAULT}/password-logins`)
-      client = new WebSocketProxyClient({ url: meta.proxy || DEFAULT_PROXY, enableWebRTC: false, autoReconnect: false })
+      client = new WebSocketProxyClient({ url: meta.proxy || DEFAULT_PROXY, enableWebRTC: false, autoReconnect: false, inbox: false })
       await client.connect()
       // El token de la bóveda cambia con cada reconexión suya, así que se vuelve a mirar el
       // canal en vez de guardarlo: el de hace una hora ya no es de nadie.
@@ -2985,7 +2985,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       const url = proxyUrl || DEFAULT_PROXY
       const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
       const { loginWithPassword: entrar } = await import(/* @vite-ignore */ `${PILAR_VAULT}/login-client`)
-      const client = new WebSocketProxyClient({ url, enableWebRTC: false, autoReconnect: false })
+      const client = new WebSocketProxyClient({ url, enableWebRTC: false, autoReconnect: false, inbox: false })
       await client.connect()
       let entrada
       try {
@@ -3896,7 +3896,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       if (typeof token !== 'string' || !token) throw new Error('registerPush requires a token')
       const v = loadVaultCert()
       const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
-      const client = new WebSocketProxyClient({ url: v?.proxy || 'wss://proxy.dotrino.com', enableWebRTC: false, autoReconnect: false })
+      const client = new WebSocketProxyClient({ url: v?.proxy || 'wss://proxy.dotrino.com', enableWebRTC: false, autoReconnect: false, inbox: false })
       await client.connect()
       try {
         await client.registerPushToken({
