@@ -1,11 +1,14 @@
-import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey } from './signature.js'
+import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, verifyData } from './signature.js'
 import { seal, open, isSealed, isBinSealed, BIN_SEALED, makeMessageKey, encryptBytes, decryptBytes } from './sealing.js'
 import { buildEncPubStatement, readEncPubStatement, isEncPub } from './encpub.js'
 import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, resolvePeerConnection, pinTurnToIPv4 } from './webrtc.js'
 import { BluetoothManager } from './ble/manager.js'
+import { LocalManager } from './local/manager.js'
 import { BLE_TAG } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
 import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
+import { decideSignal } from './signal.decision.js'
 import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
 import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
@@ -62,7 +65,7 @@ const LAN_SKIP_MS = 2 * 60_000
  * @typedef {{ bin: true, whole: Uint8Array, len: number } | { bin: false, whole: string, len: number }} Measured
  */
 /** El relevo TURN en `stats()`. @typedef {NonNullable<TransportStats['turn']>} TurnState */
-/** Un canal directo (WebRTC o Bluetooth): los dos tienen la misma forma. @typedef {WebRTCManager | BluetoothManager} DirectChannel */
+/** Un canal directo (socket local, WebRTC o Bluetooth): los tres tienen la misma forma. @typedef {WebRTCManager | BluetoothManager | LocalManager} DirectChannel */
 
 /**
  * Dotrino WebSocket proxy client.
@@ -79,6 +82,7 @@ const LAN_SKIP_MS = 2 * 60_000
  *   - 'channel_left'      (channel, token)            : peer unpublished
  *   - 'peer_disconnected' (token, channel?)           : peer dropped (with channel if it was published there)
  *   - 'peer_identity'     (token, publickey)          : that token said whose it is (helloTo)
+ *   - 'reidentified'      (token)                     : identified again on its own after a reconnect (identifyAs)
  *   - 'reconnecting'      (attempt, max)
  *   - 'reconnect_failed'  (attempts)
  */
@@ -282,6 +286,10 @@ export class WebSocketProxyClient {
     this._handlers = new Map()
     /** @type {Map<string, PendingRequest>} messageId -> { resolve, reject, timer } */
     this._pending = new Map()
+    /** Lo último que se pasó a `identifyAs`: con eso se vuelve a identificar al reconectar. @type {{ publickey: string, sign: (data: any) => Promise<any>, cert?: any, acta?: any } | null} */
+    this._identifyArgs = null
+    /** La identificación de la conexión actual (una por token). @type {{ token: string, publickey: string, cert?: any, acta?: any, promise: Promise<any> } | null} */
+    this._identifying = null
     this._nextId = 1
     /** @type {Map<string, TokenWatch>} messageId -> { token, sobre, peerPubkey, timer, queueFallback } */
     this._tokenWatch = new Map()
@@ -379,6 +387,32 @@ export class WebSocketProxyClient {
     }) : null
     if (this._ble && typeof options.acceptDirectFrom === 'function') this._ble.acceptFrom = options.acceptDirectFrom
     this._bleStarting = null
+    // EL SOCKET LOCAL (docs/socket-local.md): escalón 1, la otra punta en ESTA máquina. Solo en
+    // Node, y a propósito (`local: true`): escuchar en un socket es abrir una puerta, aunque sea
+    // solo para el mismo usuario. Arranca al identificarse (necesita la llave para firmar).
+    this._localOption = options.local || null
+    /** @type {{ publickey: string, sign: SignFn } | null} */
+    this._localSelf = null
+    /** @type {Promise<void> | null} */
+    this._localStarting = null
+    /** @type {any} */
+    this._localEncpub = null
+    this._local = this._localOption ? new LocalManager({
+      self: () => {
+        const me = /** @type {{ publickey: string, sign: SignFn }} */ (this._localSelf)
+        return { publickey: me.publickey, sign: me.sign, hello: () => this._localHello() }
+      },
+      verify: verifyData,
+      samePubkey,
+      onPeer: (peer) => this._onLocalPeer(peer),
+      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      emit: (event, ...args) => this._emit(event, ...args),
+      count: (dir, token, bytes, route) =>
+        this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
+    }) : null
+    // `acceptDirectFrom` NO se aplica aquí: existe porque negociar WebRTC/Bluetooth es parsear red
+    // de cualquiera; al socket solo llega el mismo usuario, y el saludo ya probó con firma quién es.
+    // Lo que se le pida pasa por la misma puerta que lo que llega por el proxio (la de la app).
     // LA RED LOCAL (docs/lan.md): anunciar y buscar por mDNS, solo en Node. Como el Bluetooth,
     // se pide a propósito (`lan: true`): anunciar le dice a la red que aquí hay algo.
     this._lanOption = !!options.lan
@@ -405,17 +439,22 @@ export class WebSocketProxyClient {
    * @param {string} to @param {any} payload
    */
   _signalSend (to, payload) {
+    // El camino lo decide signal.decision.js; aquí solo se ejecuta.
     const lan = this._lanSig
     const skipped = this._lanSkip.get(to)
-    if (lan && lan.peerByToken(to) && !(skipped && Date.now() - skipped < LAN_SKIP_MS)) {
+    const facts = {
+      lanSignals: !!lan, peerInLan: !!lan && !!lan.peerByToken(to),
+      lanTimedOut: !!skipped && Date.now() - skipped < LAN_SKIP_MS, proxyConnected: this._proxyOpen(),
+    }
+    if (decideSignal({ ...facts, lanSendOk: true }).tries === 'lan' && lan) {
       this._lanQueue = this._lanQueue.then(async () => {
         let ok = false
         try { ok = await lan.sendSignal(to, payload) } catch (_) { ok = false }
-        if (!ok) this._proxySendOne(to, payload)
+        if (!ok && decideSignal({ ...facts, proxyConnected: this._proxyOpen(), lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
       })
       return
     }
-    this._proxySendOne(to, payload)
+    if (decideSignal({ ...facts, lanSendOk: false }).delivered === 'proxy') this._proxySendOne(to, payload)
   }
 
   /**
@@ -502,6 +541,93 @@ export class WebSocketProxyClient {
   async _prepareWebRTC () {
     if (!this._rtc || resolvePeerConnection()) return
     await loadNodePeerConnection()
+  }
+
+  /**
+   * ENCIENDE EL SOCKET LOCAL (docs/socket-local.md), una vez. Lo llama `identify` solo; se expone
+   * para quien tiene que hablar en la misma máquina sin haber llegado al proxio (la bóveda).
+   * @param {{ publickey: string, sign: SignFn }} me
+   * @returns {Promise<void>}
+   */
+  startLocal ({ publickey, sign } = /** @type {any} */ ({})) {
+    if (!this._local) return Promise.reject(errorWithCode('local: this client was made without it (option `local`)', 'no-local'))
+    if (typeof sign !== 'function' || !publickey) return Promise.reject(new Error('startLocal requires { publickey, sign }'))
+    if (this._localSelf && !samePubkey(this._localSelf.publickey, publickey)) {
+      return Promise.reject(errorWithCode('local: already listening as another key', 'local-other-key'))
+    }
+    this._localSelf = { publickey, sign }
+    if (this._local.available) return Promise.resolve()
+    if (this._localStarting) return this._localStarting
+    const local = this._local
+    this._localStarting = (async () => {
+      /** @type {import('./local/manager.js').LocalAdapter} */
+      let adapter
+      if (this._localOption === true) {
+        const mod = './local/node.js'
+        const { openLocalNode } = /** @type {typeof import('./local/node.js')} */ (await import(/* @vite-ignore */ mod))
+        adapter = openLocalNode()
+      } else {
+        adapter = /** @type {import('./local/manager.js').LocalAdapter} */ (this._localOption)
+      }
+      await local.start(adapter)
+      if (this._closed) await local.stop()
+    })().catch((e) => {
+      this._emit('error', { type: 'local_unavailable', error: e, code: codeOf(e) })
+      throw e
+    }).finally(() => { this._localStarting = null })
+    return this._localStarting
+  }
+
+  /**
+   * ¿ESA LLAVE ESTÁ EN ESTA MÁQUINA, con canal local abierto (o que se abre ahora)? Para lo que
+   * solo tiene sentido en la misma máquina (la huella de un proceso que la bóveda mira en `/proc`).
+   * @param {string} pubkey
+   * @returns {Promise<boolean>}
+   */
+  async isLocal (pubkey) {
+    if (!this._local?.available) return false
+    return !!(await this._local.open(pubkey))
+  }
+
+  /** Lo que digo de mí al abrir un canal local: lo mismo que en el saludo, y mi llave de cifrado firmada. */
+  async _localHello () {
+    const me = /** @type {{ publickey: string, sign: SignFn }} */ (this._localSelf)
+    if (this.myEncPub && !this._localEncpub) {
+      this._localEncpub = await buildEncPubStatement({ publickey: me.publickey, encPub: this.myEncPub, sign: me.sign })
+    }
+    return { publickey: me.publickey, token: this.token || null, app: this.app || null, speaks: SPEAKS, encpub: this._localEncpub }
+  }
+
+  /**
+   * Un canal local abierto: la otra punta ya probó con su firma de quién es, así que se apunta
+   * como un saludo (`_onHello`) y su llave de cifrado como una que llega firmada por su dueño.
+   * @param {import('./local/manager.js').LocalPeer} peer
+   */
+  async _onLocalPeer ({ token, pubkey, hello }) {
+    const antes = this._tokenPubkeys.get(token)
+    if (antes && !samePubkey(antes, pubkey)) throw errorWithCode('local: that token already belongs to another key', 'hello-conflict')
+    this._tokenPubkeys.set(token, pubkey)
+    this._tokenApps.set(token, typeof hello.app === 'string' && APP_RE.test(hello.app) ? hello.app : null)
+    const speaks = new Set(Array.isArray(hello.speaks) ? hello.speaks.filter((x) => typeof x === 'string').slice(0, 32) : [])
+    this._tokenSpeaks.set(token, speaks)
+    this._pubkeySpeaks.set(pubkey, speaks)
+    if (hello.encpub) {
+      await this.learnEncPub(hello.encpub, { publickey: pubkey }).catch((e) => {
+        this._emit('error', { type: 'local_encpub', token, error: e, code: codeOf(e) })
+      })
+    }
+    this._emit('peer_identity', token, pubkey)
+  }
+
+  /**
+   * Antes de decidir por dónde va a esas llaves: si alguna está en esta máquina, se abre su
+   * canal local. Es local: o está ya o no está, así que no retrasa nada.
+   * @param {string[]} pubkeys
+   */
+  async _openLocal (pubkeys) {
+    const local = this._local
+    if (!local?.available) return
+    await Promise.all(pubkeys.map((pk) => local.open(pk)))
   }
 
   /**
@@ -650,6 +776,7 @@ export class WebSocketProxyClient {
 
   close () {
     this._closed = true
+    this._identifyArgs = null
     this.autoReconnect = false
     unregisterTransport(this)
     if (this._reconnectTimer) {
@@ -665,6 +792,7 @@ export class WebSocketProxyClient {
     this._invites.clear()
     if (this._rtc) this._rtc.closeAll()
     if (this._ble) this._ble.stop().catch(() => {})
+    if (this._local) this._local.stop().catch(() => {})
     if (this.ws) {
       try { this.ws.close(1000) } catch (_) {}
     }
@@ -793,7 +921,7 @@ export class WebSocketProxyClient {
    */
   _sendNow (tokens, payload) {
     const messageStr = this._wire(payload)
-    if (!this._rtc && !this._ble) {
+    if (!this._rtc && !this._ble && !this._local) {
       this._sendRaw({ to: tokens, message: messageStr })
       return
     }
@@ -826,6 +954,8 @@ export class WebSocketProxyClient {
    */
   /** @param {string[]} tokens */
   _upgradeDirect (tokens) {
+    // Si la otra punta está en esta máquina, el socket (escalón 1).
+    if (this._local?.available) for (const t of tokens) { const pk = this._tokenPubkeys.get(t); if (pk && !this._local.isOpen(t)) this._local.open(pk) }
     // El Bluetooth negocia en paralelo con WebRTC y deduplica solo (ble/manager.js).
     if (this._ble?.available) for (const t of tokens) if (!this._ble.isOpen(t)) this._ble.upgrade(t)
     const rtc = this._rtc
@@ -874,9 +1004,11 @@ export class WebSocketProxyClient {
    */
   _directFor (token) {
     const rtcOpen = !!this._rtc?.isOpen(token)
-    if (rtcOpen && this._rtc?.peers?.get(token)?.route !== 'turn') return this._rtc
-    if (this._ble?.isOpen(token)) return this._ble
-    if (rtcOpen) return this._rtc
+    const turn = rtcOpen && this._rtc?.peers?.get(token)?.route === 'turn'
+    const c = bestChannel({ socket: !!this._local?.isOpen(token), rtcChannel: rtcOpen ? (turn ? 'turn' : 'direct') : 'none', ble: !!this._ble?.isOpen(token) })
+    if (c === 'socket') return this._local
+    if (c === 'bluetooth') return this._ble
+    if (c === 'rtc-direct' || c === 'rtc-turn') return this._rtc
     return null
   }
 
@@ -1035,6 +1167,7 @@ export class WebSocketProxyClient {
    */
   async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
+    await this._openLocal(list)
     // Por pubkey el mensaje puede quedarse ESPERANDO en el proxio, y ahí se deja como mucho
     // 8 MB de archivo (parts.js). Lo que pasa de eso NO PUEDE ESPERAR: va por el token de cada
     // destinatario conectado (en vivo, 25 MB por el proxio, sin tope por canal directo), que
@@ -1047,14 +1180,19 @@ export class WebSocketProxyClient {
       // LO GRANDE NO VA POR EL PROXIO (parts.js, dueño 2026-12-06): por canal directo con quien
       // esté conectado, o por el buzón del perfil. Se resuelve el camino de TODOS antes de mandar
       // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
+      // El camino lo decide la escalera (route.decision.js), no este código.
       const routes = await Promise.all(list.map(async (pk) => {
-        const token = await this.locate(pk, { app: opts.app })
-        if (token && await this._waitDirect(token)) return { pk, token }
-        if (typeof this._transport?.mailbox === 'function') return { pk, token: null }
-        return null
+        const here = this._directTokenFor(pk, opts.app)
+        const pre = decideRoute(this._routeFacts(here, m, 'pubkey', pk))
+        if (pre.error === 'NOT_CONNECTED') return pre   // sin proxio no se puede ni preguntar dónde está
+        const token = here || await this.locate(pk, { app: opts.app })
+        const r = await this._decideRoute(token, m, 'pubkey', pk)
+        if (r.error !== 'none') return r
+        return { pk, token: r.route === 'mailbox' ? null : token }
       }))
-      if (routes.some((r) => !r)) throw needsDirectOrConfig(m.len, m.bin)
-      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (routes)
+      const bad = routes.find((r) => 'error' in r)
+      if (bad) throw this._routeError(/** @type {any} */ (bad), m)
+      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (/** @type {unknown} */ (routes))
       for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
       const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
@@ -1067,12 +1205,18 @@ export class WebSocketProxyClient {
     // para siempre mientras solo hubiera texto. Ahora: si con esa llave hay UN canal directo
     // abierto y es de la app a la que va, sale por él; si no, sale por el proxio y la conexión
     // mejora por debajo (sin esperar a nada).
+    // Cada destinatario por donde diga la escalera; un error de cualquiera para todo antes de mandar.
     /** @type {Array<[string, string]>} */
     const viaDirect = []
-    for (const pk of list) {
+    const decided = list.map((pk) => {
       const t = this._directTokenFor(pk, opts.app)
-      if (t) viaDirect.push([pk, t])
-      else this._upgradeDirect(this._knownTokensOf(pk))
+      return { pk, t, r: decideRoute(this._routeFacts(t, m, 'pubkey', pk)) }
+    })
+    const failed = decided.find((d) => d.r.error !== 'none')
+    if (failed) throw this._routeError(failed.r, m)
+    for (const { pk, t, r } of decided) {
+      if (t && r.route !== 'proxy') viaDirect.push([pk, t])
+      else if (r.upgrade) this._upgradeDirect(this._knownTokensOf(pk))
     }
     for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar })
     if (viaDirect.length === list.length) return
@@ -1135,6 +1279,7 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
@@ -1178,6 +1323,80 @@ export class WebSocketProxyClient {
   }
 
   /**
+   * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
+   * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar
+   */
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar) {
+    if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
+    const r = await this._decideRoute(token, m, 'token', peerPubkey)
+    if (r.error !== 'none') throw this._routeError(r, m)
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar }); return }
+    const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
+    // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
+    if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
+    // En partes por el canal directo. Si el token muere a mitad, lo que quede iría a la cola por
+    // pubkey solo si el mensaje entero cabe ahí; si el canal se cae, lo que dice `ifChannelDrops`.
+    const size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
+    const queueFallback = m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)
+    const relayFallback = r.ifChannelDrops === 'proxy'
+    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+      await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
+    }
+  }
+
+  /**
+   * Lo que sabe este cliente de un destinatario, en la forma que lee la escalera.
+   * `where` no lo sabe el cliente (null): la escalera no lo mira, y la tabla lo enseña así.
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
+   * @returns {import('./route.decision.js').RouteSituation}
+   */
+  _routeFacts (token, m, addressing, pubkey) {
+    // El mejor canal abierto lo dice `_directFor` (una sola fuente): basta con saber cuál es.
+    const d = token ? this._directFor(token) : null
+    const socket = !!d && d === this._local
+    const ble = !!d && d === this._ble
+    const turn = !!d && !ble && !socket && this._rtc?.peers?.get(/** @type {string} */ (token))?.route === 'turn'
+    const who = token || pubkey
+    return {
+      addressing, size: sizeClass(m), payload: m.bin ? 'bytes' : 'text',
+      proxyConnected: this._proxyOpen(),
+      localAvailable: !!this._local?.available, rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
+      turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
+      channel: bestChannel({ socket, rtcChannel: d && !ble && !socket ? (turn ? 'turn' : 'direct') : 'none', ble }),
+      peerOnline: !!token, peerBinary: !who || this.speaks(who, 'binary') !== false,
+      proxyBinary: Array.isArray(this.caps) && this.caps.includes('binary'),
+      directArrives: false,
+    }
+  }
+
+  /**
+   * El error que decidió la escalera, con el mismo texto y código de siempre.
+   * @param {import('./route.decision.js').RouteOutcome} r @param {Measured} m
+   */
+  _routeError (r, m) {
+    switch (r.error) {
+      case 'needs-direct-or-config': return needsDirectOrConfig(m.len, m.bin)
+      case 'NOT_CONNECTED': return errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
+      case 'peer-no-binary': return errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
+      case 'no-binary-support': return errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
+      default: return errorWithCode(`transport.route: unknown error ${r.error}`, 'route-unknown')
+    }
+  }
+
+  /**
+   * La escalera, con la espera al canal directo cuando ella la pide.
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
+   */
+  async _decideRoute (token, m, addressing, pubkey) {
+    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey))
+    if (!r.waitsDirect || !token) return r
+    // Después de esperar, lo que cuenta es lo que hay abierto ahora.
+    await this._waitDirect(token)
+    return decideRoute(this._routeFacts(token, m, addressing, pubkey))
+  }
+
+  /**
    * POR DÓNDE LE LLEGA AHORA un mensaje a este token: `socket` (la otra punta en esta
    * máquina), `direct` (WebRTC sin nadie en medio), `turn` (WebRTC por el relevo, que no puede
    * leer lo que pasa), `proxy` (en vivo por el proxio) u `offline` (no hay conexión: por
@@ -1191,6 +1410,7 @@ export class WebSocketProxyClient {
     if (!this._connected) return 'offline'
     if (!token) return 'offline'
     const d = this._directFor(token)
+    if (d && d === this._local) return 'socket'
     if (d && d === this._ble) return 'bluetooth'
     if (d) {
       const rtc = /** @type {WebRTCManager} */ (this._rtc)
@@ -1692,6 +1912,13 @@ export class WebSocketProxyClient {
     }
     const cached = this._encPubs.get(publickey)
     if (cached) return cached
+    // SI ESA LLAVE ESTÁ EN ESTA MÁQUINA, su saludo local trae la llave de cifrado firmada: no hace
+    // falta preguntarle al proxio (que puede no estar).
+    if (this._local?.available) {
+      await this._openLocal([publickey])
+      const local = this._encPubs.get(publickey)
+      if (local) return local
+    }
     // Una pregunta en vuelo por llave: una sala de ocho manda ocho mensajes a la vez y
     // preguntaría ocho veces por lo mismo.
     const inflight = this._encPubInflight.get(publickey)
@@ -2038,6 +2265,40 @@ export class WebSocketProxyClient {
     if (typeof sign !== 'function') throw new Error('identifyAs requires sign(data)')
     if (!publickey) throw new Error('identifyAs requires publickey')
     if (!this.token) throw new Error('identifyAs: not connected yet (no token)')
+    // SE RECUERDA CÓMO IDENTIFICARSE, para hacerlo solo en cada reconexión (ver `_reidentify`).
+    // Sin esto cada app tenía que acordarse de escuchar `token` y volver a firmar; la que no se
+    // acordaba quedaba conectada SIN identidad tras un reinicio del proxio, y lo que mandaba
+    // llegaba sin remitente: la bóveda lo descartaba y del otro lado se veía «no respondió»
+    // (extensión de contraseñas, 2026-12-09).
+    this._identifyArgs = { publickey, sign, cert, acta }
+    // UNA identificación por conexión: si ya hay una para este token con la misma llave (la
+    // que el pilar lanzó al reconectar), la app que también la pide recibe esa misma.
+    const cur = this._identifying
+    if (cur && cur.token === this.token && cur.publickey === publickey && cur.cert === cert && cur.acta === acta) return cur.promise
+    const token = this.token
+    const promise = this._identifyAsNow({ publickey, sign, cert, acta })
+    const entry = { token, publickey, cert, acta, promise }
+    this._identifying = entry
+    // Un fallo no se reutiliza: el siguiente intento firma otra vez.
+    promise.catch(() => { if (this._identifying === entry) this._identifying = null })
+    return promise
+  }
+
+  /**
+   * Vuelve a identificarse con lo último que se pasó a `identifyAs`. Lo llama el pilar al
+   * recibir un token nuevo (reconexión), ANTES de avisar a la app con `token`.
+   */
+  _reidentify () {
+    const args = this._identifyArgs
+    if (!args || !this.token) return
+    this.identifyAs(args).then(
+      () => this._emit('reidentified', this.token),
+      (e) => this._emit('error', { type: 'reidentify_failed', error: e, code: codeOf(e) || 'reidentify-failed' })
+    )
+  }
+
+  /** @param {{ publickey: string, sign: (data: any) => Promise<any>, cert?: any, acta?: any }} args */
+  async _identifyAsNow ({ publickey, sign, cert, acta }) {
     // El `token` lo da el proxio al conectar y va firmado aquí dentro: es el reto de esta
     // conexión, y por eso este sobre no necesita otro. Lo que le faltaba era decir a quién
     // se lo estamos dando.
@@ -2072,6 +2333,8 @@ export class WebSocketProxyClient {
     // repita. Se apunta al pedirlo y no al confirmarlo: si la identificación falla,
     // el saludo tampoco sale (el proxio no reparte a una conexión sin identidad).
     this.myPublickey = data.publickey
+    // El socket local no necesita al proxio: arranca ya, sin esperar a que confirme.
+    if (this._local && typeof sign === 'function' && data.publickey) this.startLocal({ publickey: data.publickey, sign }).catch(() => {})
     if (this._rtc && data.publickey) done.then(() => this._profileIce()).catch(() => {})
     if (this._accountMembers && data.publickey) done.then(() => this._startLanSignals()).catch(() => {})
     // ANUNCIAR LA LLAVE DE CIFRADO, y por detrás. Identificarse es lo que da dirección a
@@ -2209,6 +2472,9 @@ export class WebSocketProxyClient {
    * @returns {string | null}
    */
   _directTokenFor (pubkey, app) {
+    // El canal local primero: es el escalón 1, y su token puede no ser el del proxio.
+    const lt = this._local?.tokenOf(pubkey)
+    if (lt && this._tokensFor(pubkey, app).includes(lt)) return lt
     const tokens = this._tokensFor(pubkey, app)
     return tokens.length === 1 && this._directFor(tokens[0]) ? tokens[0] : null
   }
@@ -2718,6 +2984,9 @@ export class WebSocketProxyClient {
         /** Este nodo + los que conoce, sin repetidos. */
         this.knownNodes = /** @type {string[]} */ ([this.node, ...peers].filter((n, i, a) => n && a.indexOf(n) === i))
         this.token = /** @type {string} */ (this.instance)
+        // Antes de avisar a la app: si ella también llama `identifyAs` al oír `token`, se
+        // encuentra la identificación ya en marcha y no firma dos veces.
+        this._reidentify()
         this._emit('token', this.token)
         if (this._connectResolve) {
           this._connectResolve(/** @type {string} */ (this.token))
@@ -2840,21 +3109,25 @@ export class WebSocketProxyClient {
     }
   }
 
+  /** ¿Conectado al proxio? Una sola fuente: la lee `_sendRaw` y la escalera (route.decision.js). */
+  _proxyOpen () { return !!this.ws && this.ws.readyState === WebSocket.OPEN }
+
   /** @param {Frame} frame */
   _sendRaw (frame) {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    const ws = this.ws
+    if (!ws || !this._proxyOpen()) {
       throw errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
     }
     if (frame.message instanceof Uint8Array) {
       this._needBinaryProxy()
       const { message, ...header } = frame
       const bytes = encodeFrame(header, message)
-      this.ws.send(bytes)
+      ws.send(bytes)
       this._countOut(frame, bytes)
       return
     }
     const text = JSON.stringify(frame)
-    this.ws.send(text)
+    ws.send(text)
     this._countOut(frame, text)
   }
 

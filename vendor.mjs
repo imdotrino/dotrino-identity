@@ -80,7 +80,10 @@ export const VENDORED = [
     files: ['index.js', 'client.js', 'signature.js', 'canonical.js', 'sealing.js', 'encpub.js', 'webrtc.js', 'stats.js', 'stats-log.js', 'parts.js', 'binpack.js', 'errors.js', 'profileTransport.js', 'mailbox.js',
       // EL BLUETOOTH (≥ 0.41): client.js importa el gestor y el cable. El adaptador de Linux
       // (bluez.js, dbus.js) no viaja: solo lo carga Node, y la pestaña no puede anunciar.
-      'ble/manager.js', 'ble/wire.js'],
+      'ble/manager.js', 'ble/wire.js',
+      // LAS DECISIONES DE LA ESCALERA (≥ 0.61) y EL SOCKET LOCAL (≥ 0.62): client.js importa las
+      // dos. El adaptador de Node (local/node.js) no viaja: la pestaña no abre sockets.
+      'route.decision.js', 'signal.decision.js', 'local/manager.js'],
     note: [
       'sealing.js resuelve @dotrino/identity/content de forma PEREZOSA (= ../../content.js',
       'por el import map): solo se carga si de verdad se sella algo.',

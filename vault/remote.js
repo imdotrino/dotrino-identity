@@ -408,7 +408,8 @@ function localClient (open) {
   const handlers = new Set()
   const chan = open((reply) => { for (const h of [...handlers]) { try { h('local', reply) } catch (_) {} } })
   return {
-    // El socket de esta máquina: no toca la red, así que no hay nada que sellar (`vaultSeal.js`).
+    // El mismo proceso (la consola de la pestaña que ES la bóveda): no toca la red, así que no
+    // hay nada que sellar (`vaultSeal.js`).
     local: true,
     connect: async () => {},
     identifyAs: async () => {},
