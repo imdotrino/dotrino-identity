@@ -45,6 +45,8 @@ test('la petición entera va sellada, un sobre por bóveda, cada uno a la llave 
   // A la llave de cada bóveda, no a `dest`: la maestra de una hermana no la escucha nadie en el proxio.
   assert.deepEqual(c.wire.map((w) => w.to[0]), ['A', 'B'])
   assert.ok(c.wire.every((w) => w.opts.quiet === true))
+  // A la app de la bóveda: sin `app` el proxio se lo daba (y timbraba) a todas las apps de esa llave.
+  assert.ok(c.wire.every((w) => w.opts.app === 'vault'))
   assert.deepEqual(JSON.parse(await openWrap({ wrap: c.wire[0].message.sealed, myEncPrivateKey: a.privateKey })), payload)
   assert.deepEqual(JSON.parse(await openWrap({ wrap: c.wire[1].message.sealed, myEncPrivateKey: b.privateKey })), payload)
 })

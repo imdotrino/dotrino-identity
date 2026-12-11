@@ -98,7 +98,10 @@ export async function latestActa (client, acta) {
  * @returns {Promise<{ sealed:number, why?:string }>}
  */
 export async function sendToVault (client, { dest, to = null, acta = null, payload, quiet = false, warn = null, now = Date.now() }) {
-  const opts = quiet ? { quiet: true } : {}
+  // A LA APP DE LA BÓVEDA (`app: 'vault'`): por pubkey, lo que no dice app el proxio se lo daba a
+  // todas las apps de esa llave y las timbraba a todas (el messenger timbraba por pedidos a la
+  // bóveda y luego los tiraba, 2026-12-11).
+  const opts = { app: 'vault', ...(quiet ? { quiet: true } : {}) }
   // EL SOCKET DE ESTA MÁQUINA no toca la red (escalón 1 del transporte): no hay a quién
   // esconderle nada, y ahí la bóveda no tiene llave de cifrado que anunciar.
   if (client?.local) { client.sendByPubkey(dest, payload, opts); return { sealed: 0, why: 'local' } }
