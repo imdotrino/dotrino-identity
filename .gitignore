@@ -9,7 +9,6 @@ coverage/
 node_modules
 dist
 build
-.npmrc
 
 # La copia vendorizada de @dotrino/opaque trae su carpeta `build/` (el WASM dentro del JS),
 # y el `build` de arriba —que apunta a los compilados de cualquier proyecto— se la comía en
