@@ -17,8 +17,8 @@
 
 export const PEERS_THREAD = 'identity.peers'
 
-/** Tope de una tanda de subida (cifrada, con su sobre, queda bajo el 1 MB del proxio). */
-const PUSH_BYTES = 350_000
+/** Tope de una tanda, de subida o de bajada: el `PAGE_BYTES` de `@dotrino/store/core` (cifrada cabe por el proxio). */
+const PUSH_BYTES = 270_000
 
 /**
  * La última vez que la ficha cambió: la vio (`lastSeen`) o la tocaste (`changedAt`).
@@ -54,7 +54,7 @@ export async function syncPeers ({ peers, call }) {
   let cursor = null
   do {
     /** @type {any} */
-    const page = await call('getThreadIndexes', { keys: [PEERS_THREAD], cursor })
+    const page = await call('getThreadIndexes', { keys: [PEERS_THREAD], cursor, maxBytes: PUSH_BYTES })
     const idx = page?.indexes?.[PEERS_THREAD]
     for (const [id, ts] of idx?.items || []) remote.set(String(id), Number(ts) || 0)
     cursor = page?.next ?? null
@@ -92,7 +92,7 @@ export async function syncPeers ({ peers, call }) {
   let refs = down.length ? { [PEERS_THREAD]: down } : null
   while (refs) {
     /** @type {any} */
-    const page = await call('getEntries', { refs })
+    const page = await call('getEntries', { refs, maxBytes: PUSH_BYTES })
     for (const e of page?.threads?.[PEERS_THREAD] || []) if (e?.peer?.publickey) incoming.push(e.peer)
     refs = page?.rest && Object.keys(page.rest).length ? page.rest : null
   }
