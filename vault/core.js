@@ -1755,23 +1755,9 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
   async function adoptSealerChainNow (sealerChain) {
     const current = loadActa()
     if (!current) return { adopted: false, reason: 'no-current-record', seq: null }
-    const links = (Array.isArray(sealerChain) ? sealerChain : [])
-      .filter((/** @type {any} */ a) => a && a.profileId === current.profileId && typeof a.seq === 'number' && a.seq > current.seq)
-      .sort((/** @type {any} */ a, /** @type {any} */ b) => a.seq - b.seq)
-    if (!links.length) return { adopted: false, reason: 'nothing-to-adopt', seq: current.seq }
-    const first = await Acta.canAdopt({ candidate: links[0], current })
-    if (!first.adopt) return { adopted: false, reason: 'sealer-chain:' + first.reason, seq: current.seq }
-    for (let i = 1; i < links.length; i++) {
-      const prev = links[i - 1]
-      const a = links[i]
-      const v = await Acta.verifyActa({ acta: a, expectedProfileId: current.profileId })
-      if (!v.ok) return { adopted: false, reason: `sealer-chain:link-${i}:${v.reason}`, seq: current.seq }
-      const anchor = a.sealerAnchor
-      if (anchor && (anchor.seq !== prev.seq || anchor.hash !== await Acta.actaHash(prev))) {
-        return { adopted: false, reason: `sealer-chain:link-${i}:not-chained`, seq: current.seq }
-      }
-      if (!Acta.canSeal(prev, a.sealedBy)) return { adopted: false, reason: `sealer-chain:link-${i}:unauthorized-sealer`, seq: current.seq }
-    }
+    const r = await Acta.canAdoptBySealerChain({ chain: sealerChain, current })
+    if (!r.adopt) return { adopted: false, reason: r.reason, seq: current.seq }
+    const links = r.links
     pushHistory(current)
     for (const a of links.slice(0, -1)) pushHistory(a)
     return installActa(links[links.length - 1], 'sealer-chain')

@@ -1,17 +1,19 @@
-import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, verifyData } from './signature.js'
+import { buildSignedChannel, getPublicKeyJwk, signData, samePubkey, pubkeyKey, verifyData } from './signature.js'
 import { seal, open, isSealed, isBinSealed, BIN_SEALED, makeMessageKey, encryptBytes, decryptBytes } from './sealing.js'
 import { buildEncPubStatement, readEncPubStatement, isEncPub } from './encpub.js'
 import { WebRTCManager, RTC_TAG, DEFAULT_ICE_SERVERS, loadNodePeerConnection, resolvePeerConnection, pinTurnToIPv4 } from './webrtc.js'
 import { BluetoothManager } from './ble/manager.js'
 import { LocalManager } from './local/manager.js'
-import { BLE_TAG } from './ble/wire.js'
+import { BLE_TAG, b64u, unb64u } from './ble/wire.js'
 import { TrafficStats, utf8Length, registerTransport, unregisterTransport } from './stats.js'
-import { postToMailbox, fetchFromMailbox, isMailboxNotice, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK } from './mailbox.js'
+import { postToMailbox, fetchFromMailbox, isMailboxNotice, isMailboxNack, mailboxMessageId, mailboxTransient, needsDirectOrConfig, MAILBOX_PROGRESS_BLOCK, MAILBOX_NACK_TAG, MAILBOX_IDLE_MS } from './mailbox.js'
 import { decideRoute, bestChannel, sizeClass } from './route.decision.js'
 import { decideSignal } from './signal.decision.js'
-import { splitParts, splitBinParts, isPart, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
-import { pack, unpack, hasBinary, encodeFrame, decodeFrame } from './binpack.js'
+import { splitParts, splitBinParts, isPart, isPartsAsk, readPartsAsk, PARTS_ASK_TAG, SentParts, Reassembler, DIRECT_PART_CHARS, PROXY_PART_CHARS, QUEUE_MAX_CHARS, RELAY_MAX_CHARS, DIRECT_PART_BYTES, PROXY_PART_BYTES, QUEUE_MAX_BYTES, RELAY_MAX_BYTES } from './parts.js'
+import { pack, unpack, hasBinary, isPacked, encodeFrame, decodeFrame } from './binpack.js'
 import { errorWithCode } from './errors.js'
+import { RELAY_TAG, RELAY_ACK_TAG, RELAY_ACK_MS, RELAY_MAX_AGE_MS, SUPERPEER_MAX_CHARS, NODES_CHANNEL, NODE_APP, MAX_NODES, NODE_PENALTY_MS, NODE_CLAIM_REQ_TAG, NODE_CLAIM_TAG, checkNodeClaim, isRelay, isRelayAck, makeRelay, checkRelay, makeAck, checkAck } from './superpeer.js'
+import { CDN_TAG, CDN_MAX_HASHES, CDN_RELAY_MAX_BYTES, wireHash, cdnHashes, recipientKey, wrapKeyOf, sealedFor } from './cdn.js'
 
 /**
  * EL SALUDO: «este token es de esta identidad».
@@ -22,10 +24,8 @@ import { errorWithCode } from './errors.js'
  */
 const HELLO_TAG = '__cc_hello__'
 /**
- * Lo que este cliente entiende, y lo dice en el saludo (0.36.0). Hoy una cosa: `binary`, las
- * tramas con bytes (binpack.js). Quien saluda sin decirlo es anterior y no las entiende, así
- * que no se le mandan: se lanza `peer-no-binary` y la app lo enseña. La idea del dueño es que
- * todo pase a binario con el tiempo, y esta lista es por donde se sabrá quién ya puede.
+ * Lo que este cliente entiende, y lo dice en el saludo. Toda la red habla ya binario (tramas con
+ * bytes, binpack.js): `binary` se sigue anunciando, pero nadie lo comprueba antes de mandar.
  */
 // Lo que este cliente entiende, y lo dice al saludar (`helloTo`):
 //  - `binary`: tramas con bytes (0.36.0).
@@ -37,6 +37,22 @@ const SPEAKS = ['binary', 'parts']
 const DIRECT_WAIT_MS = 10000
 /** Tras fallar una negociación por la red local, cuánto va por el proxio la siguiente con ese token. */
 const LAN_SKIP_MS = 2 * 60_000
+/** Los almacenes de lo grande, en orden (`_sendViaMailbox`): el túnel del agente y el buzón del perfil. */
+const STORE_STEPS = ['tunnel', 'mailbox']
+/**
+ * Códigos de un escalón que no está o no está listo: se salta sin avisar. `tunnel-not-ready`: el
+ * túnel se está abriendo, o espera tras un fallo o un 429 (remote-agent ≥ 0.64.0; lo dice su log).
+ */
+const NOT_CONFIGURED = new Set(['no-tunnel', 'no-mailbox', 'no-transport-permission', 'tunnel-not-ready'])
+/** Lo enviado por un almacén se guarda esto, por si quien recibe no lo baja. */
+const BIG_KEEP_MS = 60 * 60 * 1000
+/** Y entre todo lo guardado, como mucho esto (sale lo más viejo). */
+const BIG_KEEP_BYTES = 1024 * 1024 * 1024
+/** Un escalón que no le sirvió a un destinatario se salta con él esto. */
+const STEP_SKIP_MS = 10 * 60 * 1000
+/**
+ * @typedef {{ payload: any, m: Measured, opts: any, step: number, pks: Set<string>, at: number }} BigSent
+ */
 
 /** @typedef {import('./index.js').WebSocketProxyClientOptions} WebSocketProxyClientOptions */
 /** @typedef {import('./index.js').SignFn} SignFn */
@@ -49,6 +65,12 @@ const LAN_SKIP_MS = 2 * 60_000
  * Lo que acompaña a un mensaje entregado a la app (`via`, `fromPubkey`, `sealed`…).
  * @typedef {Record<string, any>} MessageMeta
  */
+/**
+ * El acuse de un mensaje de la cola (proxio ≥ 1.16.0). Sale cuando se suelta la última retención
+ * (`hold`/`release`); `keep` lo anula: no se acusa y el proxio lo da otra vez en la próxima conexión
+ * (un fallo pasajero, como el buzón sin red).
+ * @typedef {{ hold: () => void, release: () => void, keep: () => void }} QueueAck
+ */
 /** @typedef {(...args: any[]) => void} Handler */
 /**
  * Una petición que espera su respuesta del proxio.
@@ -58,7 +80,7 @@ const LAN_SKIP_MS = 2 * 60_000
 /**
  * Un mensaje por token que, si el token murió, sale por pubkey (`_tokenFailed`).
  * @typedef {{ token: string, envelope: any, peerPubkey: string,
- *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean }} TokenWatch
+ *   timer: ReturnType<typeof setTimeout>, queueFallback: boolean, app: string | null }} TokenWatch
  */
 /**
  * Un mensaje medido para sus topes: su paquete si lleva bytes, su JSON si no.
@@ -102,6 +124,17 @@ function checkApp (app) {
   }
   return app
 }
+
+/** Un aparato de la cuenta que me mandó algo: se le pregunta qué guarda pasado este rato (cdn.js). */
+const CDN_CONFIRM_MS = 30_000
+/** Las huellas de lo recibido que se recuerdan. */
+const CDN_SEEN_MAX = 5000
+/** Cada cuánto, como mucho, se limpia el almacén del CDN. */
+const CDN_PRUNE_MS = 60 * 60 * 1000
+/** La app del cable de un `ask` cuando este cliente no dijo la suya. */
+const CDN_APP = 'cdn'
+/** A un aparato que aparece cerca (su `hi` se repite cada 30 s) se le pregunta como mucho una vez por minuto. */
+const CDN_FOUND_MS = 60_000
 
 export class WebSocketProxyClient {
   /** @param {WebSocketProxyClientOptions} [options] */
@@ -307,10 +340,14 @@ export class WebSocketProxyClient {
         const key = `${info.sender}|${info.id}`
         const seen = this._incoming.get(key)
         this._incoming.delete(key)
-        if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true }, seen.meta)
+        if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.parts - info.missing, of: info.parts, failed: true, via: seen.meta.via || 'proxy', code: 'parts-incomplete', retrying: false }, seen.meta)
         this._emit('error', { type: 'parts_incomplete', code: 'parts-incomplete', id: info.id, parts: info.parts, missing: info.missing })
-      }
+      },
+      // DEJARON DE LLEGAR PARTES: se piden las que faltan a quien las selló (dueño, 2026-12-18).
+      onAsk: (info) => { this._askParts(info) }
     })
+    /** Lo enviado en partes, para reenviar las que pidan (parts.js, `PARTS_ASK_TAG`). */
+    this._sentParts = new SentParts()
     // Las CEK de los mensajes con bytes ya abiertas, por su sobre: todas las partes de un
     // mensaje traen la misma, y abrirla es una vuelta a la bóveda. Pocas: un mensaje vivo.
     /** @type {Map<string, Promise<string>>} */
@@ -347,7 +384,7 @@ export class WebSocketProxyClient {
     this._rtc = this.enableWebRTC ? new WebRTCManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => {
         // UN CANAL QUE SE CAE SE VUELVE A INTENTAR. Sin esto, el «un intento y no más» de
         // `_upgradeDirect` sería para siempre: una desconexión momentánea condenaría a ese
@@ -377,10 +414,38 @@ export class WebSocketProxyClient {
     // adaptador propio. Encenderlo hace que el aparato anuncie que está ahí, y eso no lo
     // decide un script cualquiera que importe el pilar: lo decide quien monta el cliente.
     this._bleOption = options.bluetooth || null
+
+    // EL SUPERPAR (docs/nodo-dotrino.md, fase 1). `superpeer: true`: este aparato reenvía entre los
+    // aparatos con los que tiene canal directo lo que se sellan entre sí. `superpeers`: las llaves
+    // de los superpares en los que me apoyo; lo pequeño a quien no alcanzo directo va por uno de
+    // ellos (si tiene canal con los dos) antes que por el proxio.
+    this._isSuperpeer = !!options.superpeer
+    /** @type {Set<string>} */
+    this._superpeers = new Set(Array.isArray(options.superpeers) ? options.superpeers : [])
+    // Sin lista a mano, los nodos se buscan solos en el canal público (`findNodes: false` lo apaga).
+    this._findNodes = !this._isSuperpeer && !Array.isArray(options.superpeers) && options.findNodes !== false
+    /** @type {Map<string, number>} llave del nodo → hasta cuándo no se usa (no entregó) */
+    this._nodePenalty = new Map()
+    /** @type {string[]} nodos del canal, aún sin comprobar quién los firma */
+    this._nodeCandidates = []
+    /** @type {Map<string, { profileId: string, exp: number }>} nodo → la cuenta que lo firmó */
+    this._nodeVerified = new Map()
+    /** @type {Map<string, number>} nodo → cuándo se le pidió su firma */
+    this._nodeClaimAsked = new Map()
+    /** El «es mío» de este nodo, firmado por la cuenta de su dueño (solo si `superpeer`). */
+    this._nodeClaim = options.nodeClaim || null
+    /** @type {Map<string, (ack: { ok: boolean, code?: string }) => void>} */
+    this._relayWaiting = new Map()
+    /** @type {Map<string, number>} id → cuándo se vio (no se entrega dos veces) */
+    this._relaySeen = new Map()
+    /** @type {ReturnType<typeof setInterval> | null} */
+    this._superpeerTimer = null
+    /** @type {string | null} con qué token se apuntó este nodo en el canal de nodos */
+    this._nodesPublishedAs = null
     this._ble = this._bleOption ? new BluetoothManager({
       getSelfToken: () => this.token,
       signalSend: (to, payload) => this._signalSend(to, payload),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => this._emit(event, ...args),
       count: (dir, token, bytes, route) =>
         this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
@@ -405,7 +470,7 @@ export class WebSocketProxyClient {
       verify: verifyData,
       samePubkey,
       onPeer: (peer) => this._onLocalPeer(peer),
-      deliverMessage: (from, parsed, meta) => this._deliver(from, parsed, meta),
+      deliverMessage: (from, parsed, meta) => this._deliverDirect(from, parsed, meta),
       emit: (event, ...args) => this._emit(event, ...args),
       count: (dir, token, bytes, route) =>
         this._traffic.peer(dir, route, { token, pubkey: this._tokenPubkeys.get(token) || null }, bytes),
@@ -421,6 +486,46 @@ export class WebSocketProxyClient {
     // miembros no se enciende: hablar con alguien de fuera del acta va por el proxio.
     /** @type {(() => Array<{ pub: string, encPub: string }> | Promise<Array<{ pub: string, encPub: string }>>) | null} */
     this._accountMembers = typeof options.accountMembers === 'function' ? options.accountMembers : null
+    // EL CDN DE LA CUENTA (cdn.js, docs/cdn-de-la-cuenta.md). `cdnStore`: este aparato GUARDA lo que
+    // manda sellado por pubkey (todo aparato Node). Con `accountMembers`, este aparato PIDE a los
+    // demás de su cuenta lo que tengan para él.
+    /** @type {import('./cdn.js').CdnStore | null} */
+    this._cdnStore = options.cdnStore || null
+    // LO QUE YA SE TIENE NO SE BAJA OTRA VEZ (0.71.0): ver `_fetchMailbox`.
+    /** @type {import('./index.js').WebSocketProxyClientOptions['hasMessage'] | null} */
+    this._hasMessage = typeof options.hasMessage === 'function' ? options.hasMessage : null
+    /** Lo que se está bajando del buzón ahora, por `<quién selló>|<id del mensaje>`. @type {Set<string>} */
+    this._fetching = new Set()
+    // EL ACUSE DE LA COLA (proxio ≥ 1.16.0): lo que llega de la cola con `qid` se acusa cuando ya
+    // está entregado a la app (y un archivo del buzón, cuando bajó entero; unas partes, cuando el
+    // mensaje está entero). Hasta entonces el proxio lo guarda, y si esta conexión muere se lo da a
+    // la siguiente (dueño, 2026-12-15: el teléfono despertado por el timbre moría con la cola en RAM).
+    /** @type {number[]} */
+    this._ackIds = []
+    /** @type {ReturnType<typeof setTimeout> | null} */
+    this._ackTimer = null
+    /** Los acuses de las partes, hasta que el mensaje está entero. @type {Map<string, Array<() => void>>} */
+    this._partAcks = new Map()
+    // LO GRANDE QUE SALIÓ POR UN ALMACÉN (túnel o buzón) SE GUARDA UN RATO (dueño, 2026-12-15: el
+    // túnel vuelve «solamente si al fallar sube de escalón y no falla silenciosamente»). Si quien
+    // recibe no puede bajarlo, contesta `mailbox-nack` y se reenvía por el siguiente escalón.
+    /** @type {Map<string, BigSent>} por el id del mensaje */
+    this._bigSent = new Map()
+    /** Escalones que fallaron con un destinatario y hasta cuándo se saltan: `<pk>|<escalón>` → ms. @type {Map<string, number>} */
+    this._stepSkip = new Map()
+    /** Esta instancia: va en el aviso y el «no pude bajarlo» vuelve con ella (la misma llave puede tener varias). */
+    this._instanceId = randomId()
+    /** El plazo de las subidas y bajadas del buzón y el túnel (mailbox.js); las pruebas lo acortan. */
+    this._mailboxIdleMs = MAILBOX_IDLE_MS
+    /** Las huellas de lo que llegó en esta sesión: lo que ya se tiene, para contestar a un `offer`. */
+    this._cdnSeen = new Set()
+    /** @type {Promise<void>} las huellas se calculan en orden; un `offer` espera a las que van antes. */
+    this._cdnSeenQ = Promise.resolve()
+    /** @type {Map<string, ReturnType<typeof setTimeout>>} un `ask` aplazado por aparato de la cuenta */
+    this._cdnAskTimers = new Map()
+    this._cdnPrunedAt = 0
+    /** @type {Map<string, number>} cuándo se le preguntó a un aparato que apareció cerca */
+    this._cdnFoundAt = new Map()
     /** @type {import('./lan/signals.js').LanSignals | null} */
     this._lanSig = null
     /** @type {Promise<void> | null} */
@@ -509,6 +614,9 @@ export class WebSocketProxyClient {
         samePubkey,
         onPeer: (/** @type {string} */ pub, /** @type {{ token: string | null }} */ info) => {
           if (info.token) this._tokenPubkeys.set(info.token, pub)
+          // Un aparato de la cuenta en esta red (el `hi` va cifrado con su llave: es él): se le
+          // pregunta YA qué guarda para mí (cdn.js), sin esperar a identificarse ni a los 30 s.
+          this._cdnAskFound(pub)
         },
         onSignal: (/** @type {string} */ pub, /** @type {string | null} */ token, /** @type {any} */ body) => {
           if (!token || !body || typeof body !== 'object') return
@@ -617,6 +725,8 @@ export class WebSocketProxyClient {
       })
     }
     this._emit('peer_identity', token, pubkey)
+    // En esta misma máquina y de mi cuenta: lo que guarde para mí, ahora (cdn.js).
+    this._cdnAskFound(pubkey)
   }
 
   /**
@@ -776,6 +886,7 @@ export class WebSocketProxyClient {
 
   close () {
     this._closed = true
+    if (this._superpeerTimer) { clearInterval(this._superpeerTimer); this._superpeerTimer = null }
     this._identifyArgs = null
     this.autoReconnect = false
     unregisterTransport(this)
@@ -847,6 +958,8 @@ export class WebSocketProxyClient {
       if (this.myPublickey && this.token) this._startLanSignals().catch(() => {})
     }
     if (options.myEncPub) this.myEncPub = options.myEncPub
+    if (options.cdnStore) this._cdnStore = options.cdnStore
+    if (typeof options.hasMessage === 'function') this._hasMessage = options.hasMessage
     if (typeof options.encPubResolver === 'function') this.encPubResolver = options.encPubResolver
 
     // Se puede ENCENDER, no apagar. Bajar la exigencia en caliente dejaría que
@@ -1162,25 +1275,22 @@ export class WebSocketProxyClient {
   /**
    * @param {string|string[]} toPubkeys
    * @param {any} payload
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [options]
+   * `id`: el id del MENSAJE, el mismo si se manda otra vez. Va en el aviso del buzón para que quien
+   * ya lo tiene no lo vuelva a bajar (`hasMessage`).
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [options]
    * @returns {Promise<void>}
    */
-  async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, ...opts } = {}) {
+  async sendSealed (toPubkeys, payload, { peerEncPub, pilar = false, id, ...opts } = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
     await this._openLocal(list)
-    // Por pubkey el mensaje puede quedarse ESPERANDO en el proxio, y ahí se deja como mucho
-    // 8 MB de archivo (parts.js). Lo que pasa de eso NO PUEDE ESPERAR: va por el token de cada
-    // destinatario conectado (en vivo, 25 MB por el proxio, sin tope por canal directo), que
-    // se averigua saludándolo (`locate`). Si alguno no está conectado no sale a ninguno —se
-    // resuelven todos antes de mandar nada— y se dice con `too-big-for-queue` (dueño,
-    // 2026-12-05: la terminal no podía mandarle al teléfono más de 8 MB estando los dos en línea).
+    // LO QUE PASA DE UNA PARTE DEL PROXIO (768 KB) se decide destinatario a destinatario con la
+    // escalera (route.decision.js, dueño 2026-12-15): canal directo con quien esté conectado (se
+    // averigua saludándolo, `locate`, y se espera un rato a que abra), si no el buzón del perfil, y
+    // si no el proxio en partes: en vivo hasta 25 MB por su token, o esperando en la cola hasta
+    // 8 MB por su llave. Se resuelve el camino de TODOS antes de mandar nada: mandar a unos y
+    // fallar con otros deja a la app sin saber quién lo tiene.
     const m = this._measure(payload)
-    const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
-    if (m.len > queueMax) {
-      // LO GRANDE NO VA POR EL PROXIO (parts.js, dueño 2026-12-06): por canal directo con quien
-      // esté conectado, o por el buzón del perfil. Se resuelve el camino de TODOS antes de mandar
-      // nada: mandar a unos y fallar con otros deja a la app sin saber quién lo tiene.
-      // El camino lo decide la escalera (route.decision.js), no este código.
+    if (m.len > (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS)) {
       const routes = await Promise.all(list.map(async (pk) => {
         const here = this._directTokenFor(pk, opts.app)
         const pre = decideRoute(this._routeFacts(here, m, 'pubkey', pk))
@@ -1188,15 +1298,19 @@ export class WebSocketProxyClient {
         const token = here || await this.locate(pk, { app: opts.app })
         const r = await this._decideRoute(token, m, 'pubkey', pk)
         if (r.error !== 'none') return r
-        return { pk, token: r.route === 'mailbox' ? null : token }
+        return { pk, token: r.route === 'mailbox' ? null : token, route: r.route, seen: token }
       }))
       const bad = routes.find((r) => 'error' in r)
       if (bad) throw this._routeError(/** @type {any} */ (bad), m)
-      const ok = /** @type {Array<{ pk: string, token: string | null }>} */ (/** @type {unknown} */ (routes))
-      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar })
+      const ok = /** @type {Array<{ pk: string, token: string | null, route: string, seen?: string | null }>} */ (/** @type {unknown} */ (routes))
+      // Por su token (canal directo o el proxio en vivo); ya se esperó al directo: no se espera otra vez.
+      for (const r of ok) if (r.token) await this.sendSealedTo(r.token, payload, { peerPubkey: r.pk, peerEncPub, pilar, id, waited: true })
       // Los que van por el buzón comparten UNA subida: a cada uno solo le va el aviso.
-      const byMailbox = ok.filter((r) => !r.token).map((r) => r.pk)
-      if (byMailbox.length) await this._sendViaMailbox(byMailbox, m, { peerEncPub, pilar, ...opts })
+      const byMailbox = ok.filter((r) => r.route === 'mailbox')
+      if (byMailbox.length) await this._sendViaMailbox(byMailbox.map((r) => r.pk), payload, m, { peerEncPub, pilar, id, ...opts }, 0, Object.fromEntries(byMailbox.map((r) => [r.pk, /** @type {any} */ (r).seen || null])))
+      // Los desconectados, a la cola del proxio por su llave, en partes.
+      const queued = ok.filter((r) => !r.token && r.route === 'proxy').map((r) => r.pk)
+      if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...opts })
       return
     }
     // EL CAMINO MÁS DIRECTO TAMBIÉN POR PUBKEY (smoke:messenger-ladder, 2026-12-09). Antes todo
@@ -1218,20 +1332,30 @@ export class WebSocketProxyClient {
       if (t && r.route !== 'proxy') viaDirect.push([pk, t])
       else if (r.upgrade) this._upgradeDirect(this._knownTokensOf(pk))
     }
-    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar })
+    for (const [pk, t] of viaDirect) await this.sendSealedTo(t, payload, { peerPubkey: pk, peerEncPub, pilar, id })
     if (viaDirect.length === list.length) return
-    if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, ...opts })
-    // Por pubkey todo va por el proxio: si no admite bytes, se dice antes de mandar nada. Y
-    // si alguno de los destinatarios dijo que no los entiende, tampoco.
-    if (m.bin) { this._needBinaryProxy(); this._needPeerBinary(list) }
+    if (viaDirect.length) return this.sendSealed(list.filter((pk) => !viaDirect.some(([d]) => d === pk)), payload, { peerEncPub, pilar, id, ...opts })
+    // La escalera dijo superpar: por él; si no puede, al proxio.
+    const viaSuperpeer = await Promise.all(decided.map((d) => d.r.route === 'superpeer' ? this._sendViaSuperpeer(d.pk, payload, m, { peerEncPub, pilar }) : false))
+    const rest = list.filter((_, i) => !viaSuperpeer[i])
+    if (rest.length) await this._sendSealedByPubkey(rest, payload, m, { peerEncPub, pilar, ...opts })
+  }
+
+  /**
+   * Por el proxio, por llave (en vivo si está conectado, si no a la cola), en partes si hace falta.
+   * @param {string[]} list @param {any} payload @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   */
+  async _sendSealedByPubkey (list, payload, m, { peerEncPub, pilar = false, ...opts } = {}) {
     const partSize = m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS
     const pieces = m.len <= partSize ? [m.bin ? m.whole : payload]
       : m.bin ? splitBinParts(m.whole, partSize) : splitParts(m.whole, partSize)
+    if (pieces.length > 1) this._sentParts.keep(/** @type {any} */ (pieces), { bin: m.bin, to: list, pilar, bytes: m.len })
     // Con la llave puesta a mano se respeta tal cual: quien la pasa está diciendo que ya
     // sabe de quién es (se emparejaron), y un sobre vale para todos los destinatarios.
     if (peerEncPub) {
       const sealPiece = await this._sealerFor(m.bin, peerEncPub, list.length === 1 ? list[0] : undefined, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), opts)
+      for (const piece of pieces) this._sendByPubkeyRaw(list, await sealPiece(piece), { ...opts, keep: true })
       return
     }
     // Sin ella, se averigua. UNA ENVOLTURA POR DESTINATARIO: cada uno tiene su llave, así
@@ -1243,7 +1367,7 @@ export class WebSocketProxyClient {
     const keys = await Promise.all(list.map(async (pk) => [pk, await this.encPubOf(pk)]))
     for (const [pk, encPub] of keys) {
       const sealPiece = await this._sealerFor(m.bin, encPub, pk, pilar)
-      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), opts)
+      for (const piece of pieces) this._sendByPubkeyRaw([pk], await sealPiece(piece), { ...opts, keep: true })
     }
   }
 
@@ -1258,9 +1382,9 @@ export class WebSocketProxyClient {
    *
    * @param {string|string[]} toTokens
    * @param {any} payload
-   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean }} [opts]
+   * @param {{ peerPubkey?:string, peerEncPub?:string, pilar?:boolean, id?:string, waited?:boolean, noStores?:boolean }} [opts]  `id`: como en `sendSealed`; `waited`: interno, ya se esperó al canal directo; `noStores`: interno, ni túnel ni buzón (ya fallaron)
    */
-  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false } = {}) {
+  async sendSealedTo (toTokens, payload, { peerPubkey, peerEncPub, pilar = false, id, waited = false, noStores = false } = {}) {
     const tokens = Array.isArray(toTokens) ? toTokens : [toTokens]
     if (!peerEncPub) {
       // Si la app no lo dice, lo dice el SALUDO: `helloTo` dejó apuntado de quién es
@@ -1279,15 +1403,13 @@ export class WebSocketProxyClient {
     // mensaje del camino que toca sale en partes. El tamaño de parte lo decide el camino
     // de ahora: el canal directo admite mucho menos por mensaje que el proxio.
     const m = this._measure(payload)
-    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar)
+    if (tokens.length === 1 && peerPubkey) return this._sendSealedToOne(tokens[0], payload, m, peerPubkey, peerEncPub, pilar, id, waited, noStores)
     let direct = tokens.length === 1 && !!this._directFor(tokens[0])
     let size = m.bin ? (direct ? DIRECT_PART_BYTES : PROXY_PART_BYTES) : (direct ? DIRECT_PART_CHARS : PROXY_PART_CHARS)
     const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
     const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
     // Por token decide lo que dijo ESA conexión: lo recordado de la identidad puede ser de una
     // versión que ya se actualizó.
-    if (m.bin) this._needPeerBinary(tokens)
-    if (m.bin && !direct) this._needBinaryProxy()
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     if (m.len <= size) {
       const envelope = await sealPiece(m.bin ? m.whole : payload)
@@ -1296,14 +1418,14 @@ export class WebSocketProxyClient {
       this.send(tokens, envelope)
       return
     }
-    // Por el proxio va como mucho una parte (parts.js): lo que pasa de ahí espera al canal
+    // Por el proxio en vivo hay tope (parts.js, 25 MB): lo que pasa de ahí espera al canal
     // directo o va al buzón del perfil. Si no hay ninguno, el error claro (§5).
     if (!direct && m.len > relayMax) {
       if (tokens.length === 1 && await this._waitDirect(tokens[0])) {
         direct = true
         size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
       } else if (tokens.length === 1 && peerPubkey && typeof this._transport?.mailbox === 'function') {
-        await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar })
+        await this._sendViaMailbox([peerPubkey], payload, m, { peerEncPub, pilar, id }, 0, { [peerPubkey]: tokens[0] })
         return
       } else {
         throw needsDirectOrConfig(m.len, m.bin)
@@ -1315,7 +1437,9 @@ export class WebSocketProxyClient {
     // Y si el canal directo se cae a mitad, el resto va por el proxio en vivo solo si el
     // mensaje entero cabe por ahí; si no, se para y se dice (`direct-lost`).
     const relayFallback = m.len <= relayMax
-    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+    const split = m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size)
+    if (peerPubkey) this._sentParts.keep(split, { bin: m.bin, to: [peerPubkey], pilar, bytes: m.len })
+    for (const piece of split) {
       const envelope = await sealPiece(piece)
       if (tokens.length === 1 && peerPubkey) await this._sendPiece(tokens[0], envelope, peerPubkey, queueFallback, relayFallback)
       else this.send(tokens, envelope)
@@ -1325,22 +1449,26 @@ export class WebSocketProxyClient {
   /**
    * Sellar y mandar a UN token cuyo dueño se conoce, por el camino que decide la escalera
    * (route.decision.js). Lo que la escalera dice es lo que se hace: aquí solo se ejecuta.
-   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar
+   * @param {string} token @param {any} payload @param {Measured} m @param {string} peerPubkey @param {string} peerEncPub @param {boolean} pilar @param {string} [id] @param {boolean} [waited] @param {boolean} [noStores]
    */
-  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar) {
+  async _sendSealedToOne (token, payload, m, peerPubkey, peerEncPub, pilar, id, waited = false, noStores = false) {
     if (this._local?.available && !this._local.isOpen(token)) await this._openLocal([peerPubkey])
-    const r = await this._decideRoute(token, m, 'token', peerPubkey)
+    const r = await this._decideRoute(token, m, 'token', peerPubkey, waited, noStores)
     if (r.error !== 'none') throw this._routeError(r, m)
-    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], m, { peerEncPub, pilar }); return }
+    if (r.route === 'mailbox') { await this._sendViaMailbox([peerPubkey], payload, m, { peerEncPub, pilar, id }, 0, { [peerPubkey]: token }); return }
     const sealPiece = await this._sealerFor(m.bin, peerEncPub, peerPubkey, pilar)
     // Entero: por el canal abierto, o por el proxio subiendo de escalón por debajo.
     if (!r.parts) { this._sendToTokenOrQueue(token, await sealPiece(m.bin ? m.whole : payload), peerPubkey); return }
-    // En partes por el canal directo. Si el token muere a mitad, lo que quede iría a la cola por
-    // pubkey solo si el mensaje entero cabe ahí; si el canal se cae, lo que dice `ifChannelDrops`.
-    const size = m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS
+    // En partes, por el canal directo o por el proxio en vivo. Si el token muere a mitad, lo que
+    // quede iría a la cola por pubkey solo si el mensaje entero cabe ahí; si el canal directo se
+    // cae, lo que dice `ifChannelDrops`.
+    const viaProxy = r.route === 'proxy'
+    const size = viaProxy ? (m.bin ? PROXY_PART_BYTES : PROXY_PART_CHARS) : (m.bin ? DIRECT_PART_BYTES : DIRECT_PART_CHARS)
     const queueFallback = m.len <= (m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS)
-    const relayFallback = r.ifChannelDrops === 'proxy'
-    for (const piece of (m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size))) {
+    const relayFallback = viaProxy || r.ifChannelDrops === 'proxy'
+    const split = m.bin ? splitBinParts(m.whole, size) : splitParts(m.whole, size)
+    this._sentParts.keep(split, { bin: m.bin, to: [peerPubkey], pilar, bytes: m.len })
+    for (const piece of split) {
       await this._sendPiece(token, await sealPiece(piece), peerPubkey, queueFallback, relayFallback)
     }
   }
@@ -1351,23 +1479,31 @@ export class WebSocketProxyClient {
    * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
    * @returns {import('./route.decision.js').RouteSituation}
    */
-  _routeFacts (token, m, addressing, pubkey) {
+  _routeFacts (token, m, addressing, pubkey, noStores = false) {
     // El mejor canal abierto lo dice `_directFor` (una sola fuente): basta con saber cuál es.
     const d = token ? this._directFor(token) : null
     const socket = !!d && d === this._local
     const ble = !!d && d === this._ble
     const turn = !!d && !ble && !socket && this._rtc?.peers?.get(/** @type {string} */ (token))?.route === 'turn'
-    const who = token || pubkey
     return {
-      addressing, size: sizeClass(m), payload: m.bin ? 'bytes' : 'text',
+      addressing, size: sizeClass(m),
       proxyConnected: this._proxyOpen(),
       localAvailable: !!this._local?.available, rtcAvailable: !!this._rtc, bleAvailable: !!this._ble?.available,
-      turnConfigured: !!this._transport?.ice, mailbox: typeof this._transport?.mailbox === 'function',
+      turnConfigured: !!this._transport?.ice,
+      // El escalón de los almacenes: el túnel del agente y el buzón del perfil (`_sendViaMailbox`).
+      mailbox: !noStores && (typeof this._transport?.mailbox === 'function' || typeof this._transport?.tunnel === 'function'),
       channel: bestChannel({ socket, rtcChannel: d && !ble && !socket ? (turn ? 'turn' : 'direct') : 'none', ble }),
-      peerOnline: !!token, peerBinary: !who || this.speaks(who, 'binary') !== false,
-      proxyBinary: Array.isArray(this.caps) && this.caps.includes('binary'),
+      peerOnline: !!token,
       directArrives: false,
+      superpeer: !!pubkey && this._superpeerToken(pubkey) != null,
     }
+  }
+
+  /** El token de un superpar con canal directo abierto que me sirve para llegar a `pk` (no él mismo). @param {string} pk */
+  _superpeerToken (pk) {
+    if (!this._superpeers.size || !this._identifyArgs) return null
+    if ([...this._superpeers].some((sp) => samePubkey(sp, pk))) return null
+    return [...this._superpeers].map((sp) => this._directTokenFor(sp, undefined)).find((t) => t && this._directFor(t)) || null
   }
 
   /**
@@ -1378,22 +1514,20 @@ export class WebSocketProxyClient {
     switch (r.error) {
       case 'needs-direct-or-config': return needsDirectOrConfig(m.len, m.bin)
       case 'NOT_CONNECTED': return errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
-      case 'peer-no-binary': return errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
-      case 'no-binary-support': return errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
       default: return errorWithCode(`transport.route: unknown error ${r.error}`, 'route-unknown')
     }
   }
 
   /**
-   * La escalera, con la espera al canal directo cuando ella la pide.
-   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey]
+   * La escalera, con la espera al canal directo cuando ella la pide (`waited`: ya se esperó).
+   * @param {string | null} token @param {Measured} m @param {'token' | 'pubkey'} addressing @param {string} [pubkey] @param {boolean} [waited] @param {boolean} [noStores]
    */
-  async _decideRoute (token, m, addressing, pubkey) {
-    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey))
-    if (!r.waitsDirect || !token) return r
+  async _decideRoute (token, m, addressing, pubkey, waited = false, noStores = false) {
+    const r = decideRoute(this._routeFacts(token, m, addressing, pubkey, noStores))
+    if (!r.waitsDirect || !token || waited) return r
     // Después de esperar, lo que cuenta es lo que hay abierto ahora.
     await this._waitDirect(token)
-    return decideRoute(this._routeFacts(token, m, addressing, pubkey))
+    return decideRoute(this._routeFacts(token, m, addressing, pubkey, noStores))
   }
 
   /**
@@ -1458,7 +1592,6 @@ export class WebSocketProxyClient {
     if (!relayFallback) {
       throw errorWithCode('the direct channel closed in the middle of a message too big for the proxy', 'direct-lost')
     }
-    if (envelope instanceof Uint8Array) this._needBinaryProxy()
     this._sendToTokenOrQueue(token, envelope, peerPubkey, { queueFallback, skipDirect: true })
     await new Promise((r) => setTimeout(r, 20))
   }
@@ -1475,14 +1608,14 @@ export class WebSocketProxyClient {
    *
    * @param {string} token
    * @param {any} payload
-   * @param {{ peerPubkey:string }} opts
+   * @param {{ peerPubkey:string, app?:string }} opts  `app`: a qué app va si sale por la pubkey
    */
-  sendToOrQueue (token, payload, { peerPubkey } = /** @type {any} */ ({})) {
+  sendToOrQueue (token, payload, { peerPubkey, app } = /** @type {any} */ ({})) {
     if (!token || !peerPubkey) {
       throw errorWithCode('sendToOrQueue: needs the token and whose it is (peerPubkey)', 'no-peer-identity')
     }
     if (!this._queueBehindParts([token], payload, peerPubkey).length) return
-    this._sendToTokenOrQueue(token, payload, peerPubkey)
+    this._sendToTokenOrQueue(token, payload, peerPubkey, { app })
   }
 
   /**
@@ -1561,9 +1694,10 @@ export class WebSocketProxyClient {
    * @param {string} token
    * @param {any} envelope
    * @param {string} peerPubkey
-   * @param {{ queueFallback?: boolean, skipDirect?: boolean }} [opts]
+   * @param {{ queueFallback?: boolean, skipDirect?: boolean, app?: string | null }} [opts]  `app`: a
+   *   qué app va si sale por la pubkey; sin ella, la que dijo el saludo de ese token
    */
-  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false } = {}) {
+  _sendToTokenOrQueue (token, envelope, peerPubkey, { queueFallback = true, skipDirect = false, app = null } = {}) {
     if (this.requireSealed && !this._isSealed(envelope)) {
       throw errorWithCode('requireSealed: refusing to send a directed message in the clear — use sendSealedTo()', 'unsealed')
     }
@@ -1572,7 +1706,7 @@ export class WebSocketProxyClient {
     const id = `msg_${this._nextId++}`
     const timer = setTimeout(() => this._tokenWatch.delete(id), 15000)
     timer.unref?.()
-    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback })
+    this._tokenWatch.set(id, { token, envelope, peerPubkey, timer, queueFallback, app: checkApp(app) || this._tokenApps.get(token) || null })
     try {
       this._sendRaw({ to: [token], message: messageStr, id })
     } catch (e) {
@@ -1599,7 +1733,8 @@ export class WebSocketProxyClient {
       this._emit('error', { type: 'client', error: 'the peer left in the middle of a message too big to wait in the proxy', code: 'too-big-for-queue', peerPubkey: w.peerPubkey })
       return
     }
-    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
+    // A LA MISMA APP: por pubkey, sin app el proxio no timbra a ninguna (proxio ≥ 1.14.0).
+    try { this._sendByPubkeyRaw([w.peerPubkey], w.envelope, { ...(w.app ? { app: w.app } : {}), keep: true }) } catch (e) { this._emit('error', { type: 'client', error: /** @type {{ message?: string }} */ (e).message, code: codeOf(e) }) }
   }
 
   // ---------- el saludo: de quién es este token ----------
@@ -1723,18 +1858,6 @@ export class WebSocketProxyClient {
     return set ? set.has(feature) : null
   }
 
-  /**
-   * Antes de mandar bytes: si alguno dijo que no los entiende, no sale nada y se dice.
-   * @param {string[]} targets
-   */
-  _needPeerBinary (targets) {
-    for (const t of targets) {
-      if (t && this.speaks(t, 'binary') === false) {
-        throw errorWithCode('the other side does not take binary messages (it needs @dotrino/proxy-client >= 0.36.0)', 'peer-no-binary')
-      }
-    }
-  }
-
   /** @param {string} from @param {Frame} msg */
   _onHello (from, msg) {
     if (typeof msg.publickey !== 'string' || !msg.publickey) return
@@ -1795,6 +1918,215 @@ export class WebSocketProxyClient {
     return open(env, this.myEncPrivateKey)
   }
 
+  /** El «es mío» de este nodo (lo pide quien se apoya en él). @param {any} claim */
+  setNodeClaim (claim) { this._nodeClaim = claim || null }
+
+  /** Las llaves de los superpares en los que me apoyo. @param {string[]} list */
+  setSuperpeers (list) {
+    this._superpeers = new Set(Array.isArray(list) ? list.filter((x) => typeof x === 'string' && x) : [])
+    this._findNodes = false   // una lista a mano manda sobre la búsqueda
+    this._keepSuperpeersSoon()
+  }
+
+  /**
+   * EL CANAL CON EL SUPERPAR SE TIENE ABIERTO: sin él no sirve de nada. Cada 30 s, a cada superpar
+   * sin canal directo se le busca por el proxio (`locate`) y se le abre, por debajo y sin bloquear.
+   */
+  _keepSuperpeersSoon () {
+    if (this._superpeerTimer || (!this._superpeers.size && !this._findNodes && !this._isSuperpeer)) return
+    let n = 0
+    const tick = async () => {
+      if (this._closed) return
+      if (!this._superpeers.size && !this._findNodes && !this._isSuperpeer) { if (this._superpeerTimer) clearInterval(this._superpeerTimer); this._superpeerTimer = null; return }
+      if (!this.myPublickey || !this._proxyOpen()) return
+      // Un nodo se apunta en el canal de nodos (los canales caducan a los 20 min: cada 5 min, y al
+      // reconectar porque el token cambia).
+      if (this._isSuperpeer) {
+        if (n % 10 === 0 || this._nodesPublishedAs !== this.token) {
+          this._nodesPublishedAs = this.token
+          await this.publish(NODES_CHANNEL).catch((e) => { this._nodesPublishedAs = null; this._emit('error', { type: 'superpeer', code: codeOf(e) || 'publish-failed', error: e }) })
+        }
+        n++
+        return
+      }
+      // La lista de nodos cambia poco: se lee al arrancar y cada 5 min (no más: lo pide cada aparato).
+      if (this._findNodes && n++ % 10 === 0) await this._findNodesNow().catch(() => {})
+      for (const sp of new Set([...this._superpeers, ...this._nodeCandidates])) {
+        if (this._directTokenFor(sp, undefined)) { this._askNodeClaim(sp); continue }
+        // Sin canal: se busca su conexión de nodo (con app: un saludo por llave sin app es un
+        // error del que manda) y, en cuanto abre canal, se le pide la firma (`_askNodeClaimSoon`).
+        this.locate(sp, { app: NODE_APP }).then((tok) => { if (tok) { this._upgradeDirect([tok]); this._askNodeClaimSoon(sp) } }).catch(() => {})
+      }
+    }
+    const timer = /** @type {any} */ (setInterval(tick, 30_000))
+    timer.unref?.()
+    this._superpeerTimer = timer
+    const first = /** @type {any} */ (setTimeout(tick, 2_000))
+    first.unref?.()
+  }
+
+  /**
+   * Manda `payload` a `pk` por un superpar con el que tengo canal directo, firmado con mi llave.
+   * true si el superpar lo pasó; false si no hay superpar, no cabe o no pudo (y va al proxio).
+   * @param {string} pk @param {any} payload @param {Measured} m @param {{ peerEncPub?: string, pilar?: boolean }} o
+   * @returns {Promise<boolean>}
+   */
+  async _sendViaSuperpeer (pk, payload, m, { peerEncPub, pilar = false } = {}) {
+    const me = this._identifyArgs
+    if (!me || m.bin || m.len > SUPERPEER_MAX_CHARS) return false
+    const token = this._superpeerToken(pk)
+    if (!token) return false
+    const encPub = peerEncPub || await this.encPubOf(pk).catch(() => null)
+    if (!encPub) return false
+    const env = await this._seal(payload, encPub, pk, pilar)
+    const id = `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+    const frame = await makeRelay({ id, to: pk, from: me.publickey, env, sign: (d) => normalizeSignature(me.sign, d) })
+    /** @type {Promise<{ ok: boolean, code?: string }>} */
+    const acked = new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ ok: false, code: 'timeout' }), RELAY_ACK_MS)
+      this._relayWaiting.set(id, async (a) => {
+        // «Llegó» solo vale firmado por el destinatario; «no» del nodo vale tal cual.
+        if (a.ok && !(await checkAck(a, { id, me: me.publickey, recipient: pk, verify: verifyData, same: samePubkey }))) return
+        clearTimeout(timer); resolve({ ok: !!a.ok, code: a.code })
+      })
+    })
+    if (!this._tryDirect(token, JSON.stringify(frame))) { this._relayWaiting.delete(id); return false }
+    const ack = await acked
+    this._relayWaiting.delete(id)
+    if (!ack.ok) {
+      this._emit('transport_step_failed', { step: 'superpeer', to: pk, code: ack.code || 'relay-refused' })
+      // Sin recibo, el nodo no entregó: se deja de usar un rato y se busca otro.
+      if (ack.code === 'timeout') { const node = this._tokenPubkeys.get(token); if (node) this._penalizeNode(node) }
+    }
+    return ack.ok
+  }
+
+  /**
+   * Un marco de superpar que llega por un canal directo: si es para mí, lo compruebo y lo entrego
+   * como de quien lo firmó; si soy superpar, lo paso a su destinatario si tengo canal con él.
+   * @param {string} from @param {string | null} fromPk @param {any} f
+   */
+  async _onRelay (from, fromPk, f) {
+    const me = this._identifyArgs?.publickey
+    const ack = (/** @type {boolean} */ ok, /** @type {string} */ code = '') => this._tryDirect(from, JSON.stringify({ t: RELAY_ACK_TAG, id: f.id, ok, ...(code ? { code } : {}) }))
+    if (me && samePubkey(f.to, me)) {
+      const now = Date.now()
+      for (const [k, at] of this._relaySeen) if (now - at > RELAY_MAX_AGE_MS) this._relaySeen.delete(k)
+      if (this._relaySeen.has(f.id)) return
+      const r = await checkRelay(f, { me, now, verify: verifyData, same: samePubkey })
+      if (!r.ok) { this._emit('error', { type: 'superpeer', code: `relay-${r.reason}` }); return }
+      this._relaySeen.set(f.id, now)
+      const me2 = this._identifyArgs
+      if (me2) this._tryDirect(from, JSON.stringify(await makeAck({ id: f.id, to: f.from, from: me2.publickey, sign: (d) => normalizeSignature(me2.sign, d) })))
+      this._deliver('superpeer:' + from, f.env, { via: 'superpeer', fromPubkey: f.from, relayedBy: fromPk })
+      return
+    }
+    if (!this._isSuperpeer) return ack(false, 'not-a-superpeer')
+    // Solo reenvío lo que manda quien está al otro lado del canal: no hago de cadena de nadie.
+    if (!fromPk || !samePubkey(f.from, fromPk)) return ack(false, 'sender-is-not-peer')
+    const wire = JSON.stringify(f)
+    if (wire.length > SUPERPEER_MAX_CHARS + 4096) return ack(false, 'too-big')
+    const to = this._directTokenFor(f.to, undefined)
+    if (!to || !this._tryDirect(to, wire)) return ack(false, 'no-channel-to-recipient')
+    // El «llegó» lo manda el destinatario, firmado: lo paso cuando vuelva (`_onRelayAck`).
+  }
+
+  /**
+   * Un recibo o un «no». Si es para mí, lo espera `_sendViaSuperpeer`. Si soy superpar y es un
+   * recibo firmado para otro, se lo paso: solo de quien lo firma, para no hacer de cadena de nadie.
+   * @param {string} from @param {string | null} fromPk @param {any} a
+   */
+  _onRelayAck (from, fromPk, a) {
+    const me = this._identifyArgs?.publickey
+    if (this._isSuperpeer && typeof a.to === 'string' && !(me && samePubkey(a.to, me))) {
+      if (!fromPk || typeof a.from !== 'string' || !samePubkey(a.from, fromPk)) return
+      const to = this._directTokenFor(a.to, undefined)
+      if (to) this._tryDirect(to, JSON.stringify(a))
+      return
+    }
+    this._relayWaiting.get(a.id)?.(a)
+  }
+
+  /** @param {string} node */
+  _penalizeNode (node) {
+    this._nodePenalty.set(node, Date.now() + NODE_PENALTY_MS)
+    if (this._findNodes) for (const sp of [...this._superpeers]) if (samePubkey(sp, node)) this._superpeers.delete(sp)
+  }
+
+  /**
+   * A un candidato con canal se le pide su firma, y cada 5 min hasta que la dé.
+   * @param {string} sp
+   */
+  _askNodeClaim (sp) {
+    const t = this._directTokenFor(sp, undefined)
+    const now = Date.now()
+    if (!t || !this._findNodes || this._nodeVerified.has(sp) || now - (this._nodeClaimAsked.get(sp) || 0) <= 5 * 60_000) return false
+    this._nodeClaimAsked.set(sp, now)
+    this._tryDirect(t, JSON.stringify({ t: NODE_CLAIM_REQ_TAG }))
+    return true
+  }
+
+  /**
+   * Pide la firma en cuanto el canal con el nodo abre (hasta 15 s), sin esperar al siguiente
+   * tic de 30 s: un aparato recién llegado empieza a usar el nodo en segundos.
+   * @param {string} sp
+   */
+  _askNodeClaimSoon (sp) {
+    let tries = 30
+    const step = () => {
+      if (this._askNodeClaim(sp) || this._directTokenFor(sp, undefined) || --tries <= 0) return
+      const tm = /** @type {any} */ (setTimeout(step, 500)); tm.unref?.()
+    }
+    step()
+  }
+
+  /**
+   * LOS NODOS SE BUSCAN SOLOS: se lee el canal público de nodos, se saluda a los que no se conocen
+   * (el saludo dice su llave) y se eligen hasta MAX_NODES que no hayan fallado hace poco.
+   */
+  async _findNodesNow () {
+    if (!this._findNodes || !this.myPublickey || !this._proxyOpen()) return
+    /** @type {string[]} */
+    let tokens = []
+    try { tokens = await this.listChannel(NODES_CHANNEL) } catch (_) { return }
+    const unknown = tokens.filter((t) => t !== this.token && !this._tokenPubkeys.has(t))
+    if (unknown.length) { this.helloTo(unknown); await new Promise((r) => setTimeout(r, 1500)) }
+    const now = Date.now()
+    /** @type {string[]} */
+    const found = []
+    for (const t of tokens) {
+      const pk = this._tokenPubkeys.get(t)
+      if (!pk || samePubkey(pk, this.myPublickey) || found.some((k) => samePubkey(k, pk))) continue
+      found.push(pk)
+    }
+    // Un nodo solo se usa cuando se comprobó que lo firmó una cuenta (`_onNodeClaim`). Aquí se
+    // eligen los candidatos (los que no fallaron hace poco), y el temporizador les abre canal y
+    // les pide su firma.
+    this._nodeCandidates = found.filter((pk) => (this._nodePenalty.get(pk) || 0) < now).slice(0, MAX_NODES * 2)
+    this._superpeers = new Set([...this._superpeers].filter((sp) => (this._nodePenalty.get(sp) || 0) < now && (this._nodeVerified.get(sp)?.exp || 0) > now))
+  }
+
+  /**
+   * La firma de un nodo, que llegó por su canal directo: si una cuenta dice que es suyo, se usa.
+   * @param {string} fromPk @param {any} claim
+   */
+  async _onNodeClaim (fromPk, claim) {
+    if (!this._findNodes || !this._nodeCandidates.some((c) => samePubkey(c, fromPk))) return
+    /** @type {any} */
+    let lib
+    try {
+      // @ts-expect-error -- `@dotrino/identity/assertion` es dependencia par del pilar, como `content`.
+      lib = await import('@dotrino/identity/assertion')
+    } catch (e) {
+      this._emit('error', { type: 'superpeer', code: 'no-identity-assertion', error: e })
+      return
+    }
+    const ok = await checkNodeClaim(claim, fromPk, { verifySignedFor: lib.verifySignedFor, same: samePubkey })
+    if (!ok) { this._emit('error', { type: 'superpeer', code: 'node-claim-invalid' }); this._penalizeNode(fromPk); return }
+    this._nodeVerified.set(fromPk, ok)
+    if (this._superpeers.size < MAX_NODES && ![...this._superpeers].some((sp) => samePubkey(sp, fromPk))) this._superpeers.add(fromPk)
+  }
+
   /**
    * Quién sella las piezas de UN mensaje hacia UN destinatario. Con bytes (sealing.js): una
    * CEK para el mensaje entero, sellada una vez con el sellado de siempre, y cada pieza
@@ -1839,13 +2171,6 @@ export class WebSocketProxyClient {
     if (typeof payload === 'string' || payload instanceof Uint8Array) return payload
     if (hasBinary(payload)) return pack(payload)
     return JSON.stringify(payload)
-  }
-
-  /** Un mensaje con bytes por el proxio necesita uno que admita tramas binarias (websocket-proxy ≥ 1.6.0). */
-  _needBinaryProxy () {
-    if (!Array.isArray(this.caps) || !this.caps.includes('binary')) {
-      throw errorWithCode('this proxy does not take binary frames (it needs websocket-proxy >= 1.6.0)', 'no-binary-support')
-    }
   }
 
   /**
@@ -2129,46 +2454,87 @@ export class WebSocketProxyClient {
    * @param {MessageMeta} fullMeta
    */
   _handOpened (from, opened, fullMeta) {
+    // Lo que llega por el proxio dirigido a mi TOKEN no trae la llave de quien lo manda; la sé por
+    // su saludo firmado. Sin esto, las partes de un mismo envío que llegan unas por el canal directo
+    // y otras por el proxio se agrupaban como de dos remitentes y no se rearmaban nunca.
+    if (!fullMeta.fromPubkey && from) {
+      const pk = this._tokenPubkeys.get(from)
+      if (pk) fullMeta = { ...fullMeta, fromPubkey: pk }
+    }
+    // «No pude bajarlo» de alguien a quien se le mandó algo por un almacén. Solo sellado (dice quién).
+    if (isMailboxNack(opened)) {
+      if (fullMeta.sealed && !fullMeta.viaMailbox) this._onMailboxNack(from, opened, fullMeta)
+      return
+    }
     if (isMailboxNotice(opened)) {
       // Solo sellado y de primer nivel: un aviso dentro de lo bajado de un buzón no se sigue.
       if (!fullMeta.sealed || fullMeta.viaMailbox) {
         this._emit('error', { type: 'mailbox_failed', from, code: 'mailbox-bad-notice' })
         return
       }
-      this._fetchMailbox(from, opened, fullMeta)
+      const ack = fullMeta.queueAck
+      ack?.hold()
+      this._fetchMailbox(from, opened, fullMeta).then((ok) => { if (!ok) ack?.keep(); ack?.release() })
+      return
+    }
+    // «Me faltan estas partes» de quien recibía algo mío en partes. Solo sellado (dice quién).
+    if (isPartsAsk(opened)) {
+      if (fullMeta.sealed) this._onPartsAsk(from, opened, fullMeta)
       return
     }
     if (isPart(opened)) {
       // Se agrupa por quien selló: solo esa llave pudo armar cada parte.
-      const sender = fullMeta.senderEncPub || fullMeta.fromPubkey || from || ''
+      // La llave normalizada: las partes de un mismo envío llegan unas por el canal directo y otras
+      // por el proxio, y cada camino escribe el JWK con otro orden de campos.
+      const sender = fullMeta.senderEncPub || pubkeyKey(fullMeta.fromPubkey || '') || from || ''
       const id = opened.__dotrino_part?.id
       const key = `${sender}|${id}`
+      // Cada parte de la cola se acusa cuando el mensaje está entero (o falló): si la app muere a mitad,
+      // el proxio vuelve a dar las que ya llegaron.
+      const pack = /** @type {QueueAck | undefined} */ (fullMeta.queueAck)
+      if (pack) { pack.hold(); const l = this._partAcks.get(key) || []; l.push(pack.release); this._partAcks.set(key, l) }
+      const releaseParts = () => { const l = this._partAcks.get(key); this._partAcks.delete(key); l?.forEach((r) => r()) }
       let whole
       try { whole = this._parts.add(sender, opened) }
       catch (e) {
-        if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true }, fullMeta)
+        releaseParts()
+        if (this._incoming.delete(key)) this._emit('incoming', from, { id, got: 0, of: opened.__dotrino_part.n, failed: true, via: fullMeta.via || 'proxy', code: codeOf(e) || 'bad-part', retrying: false }, fullMeta)
         this._emit('error', { type: 'bad_part', from, code: codeOf(e) || 'bad-part', error: e })
         return
       }
       const n = opened.__dotrino_part.n
       if (whole !== null) {
         this._incoming.delete(key)
-        this._emit('incoming', from, { id, got: n, of: n, done: true }, fullMeta)
-        this._emit('message', from, whole, { ...fullMeta, parts: n })
+        this._emit('incoming', from, { id, got: n, of: n, done: true, via: fullMeta.via || 'proxy' }, fullMeta)
+        try { if (!this._takeNodeClaim(whole, fullMeta)) this._emit('message', from, whole, { ...fullMeta, parts: n }) } finally { releaseParts() }
         return
       }
       this._incoming.set(key, { from, meta: fullMeta })
       const p = this._parts.progress(sender, id)
-      if (p) this._emit('incoming', from, { id, got: p.got, of: p.of }, fullMeta)
+      if (p) this._emit('incoming', from, { id, got: p.got, of: p.of, via: fullMeta.via || 'proxy' }, fullMeta)
       return
     }
+    if (this._takeNodeClaim(opened, fullMeta)) return
     this._emit('message', from, opened, fullMeta)
+  }
+
+  /**
+   * La firma de un nodo que le pedí: llega sellada (dice quién la manda) y no es para la app.
+   * @param {any} m @param {any} meta @returns {boolean} si era eso
+   */
+  _takeNodeClaim (m, meta) {
+    if (!m || typeof m !== 'object' || m.t !== NODE_CLAIM_TAG) return false
+    if (meta?.sealed && meta.fromPubkey) {
+      this._onNodeClaim(meta.fromPubkey, m.claim).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-failed', error: e }))
+    }
+    return true
   }
 
   /**
    * @param {string | string[]} toPubkeys
    * @param {any} payload
-   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * @param {{ ephemeral?: boolean, quiet?: boolean, app?: string, keep?: boolean }} [opts]
+   *   `keep`: es un sobre sellado y, si este aparato es CDN (`cdnStore`), se guarda (cdn.js).
    */
   _sendByPubkeyRaw (toPubkeys, payload, opts = {}) {
     const list = Array.isArray(toPubkeys) ? toPubkeys : [toPubkeys]
@@ -2183,6 +2549,285 @@ export class WebSocketProxyClient {
     const app = checkApp(opts.app)
     if (app) msg.app = app
     this._sendRaw(msg)
+    if (opts.keep && !opts.ephemeral && this._cdnStore) this._cdnKeep(list, /** @type {string | Uint8Array} */ (msg.message), app || null)
+  }
+
+  // ---------- el CDN de la cuenta (cdn.js, docs/cdn-de-la-cuenta.md) ----------
+
+  /**
+   * Guarda lo que acaba de salir sellado por pubkey, una vez por destinatario. Por detrás: el
+   * mensaje ya salió y guardarlo no lo puede retrasar. Si falla, se dice.
+   * @param {string[]} list @param {string | Uint8Array} wire @param {string | null} app
+   */
+  _cdnKeep (list, wire, app) {
+    const store = this._cdnStore
+    if (!store) return
+    const ts = Date.now()
+    wireHash(wire)
+      .then((h) => Promise.all(list.map((to) => store.put({ h, to: recipientKey(to), app, ts, wire }))))
+      .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-keep-failed', error: e }))
+    // Lo caducado (7 días) y lo que pasa del tope se borra al guardar, una vez por hora como mucho.
+    if (ts - this._cdnPrunedAt >= CDN_PRUNE_MS) {
+      this._cdnPrunedAt = ts
+      store.prune(ts).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-prune-failed', error: e }))
+    }
+  }
+
+  /** Las llaves de los demás aparatos de mi cuenta. @returns {Promise<string[]>} */
+  async _cdnMembers () {
+    return (await this._cdnMemberList()).map((m) => m.pub)
+  }
+
+  /** Los demás aparatos de mi cuenta, con su llave de cifrado si el acta la trae. */
+  async _cdnMemberList () {
+    if (!this._accountMembers) return []
+    const members = await this._accountMembers()
+    if (!Array.isArray(members)) throw errorWithCode('accountMembers did not return a list', 'cdn-bad-members')
+    /** @type {Array<{ pub: string, encPub: string | null }>} */
+    const out = []
+    for (const m of members) {
+      const pub = m?.pub
+      if (typeof pub !== 'string' || !pub || samePubkey(pub, this.myPublickey)) continue
+      out.push({ pub, encPub: typeof m.encPub === 'string' && m.encPub ? m.encPub : null })
+    }
+    return out
+  }
+
+  /**
+   * LO RECIBIDO, para los demás aparatos de mi cuenta (cdn.js): si el sobre va también para
+   * alguno, se guarda para él, con quién lo mandó. Solo para los que lo pueden abrir (su llave de
+   * cifrado está en el `wrap`); el que no trae llave de cifrado en el acta no se puede comprobar
+   * y no se le guarda nada. Por detrás, como al guardar lo que sale.
+   * @param {unknown} wire @param {string} fromPk
+   */
+  _cdnKeepReceived (wire, fromPk) {
+    const store = this._cdnStore
+    if (!store || (typeof wire !== 'string' && !(wire instanceof Uint8Array))) return
+    const len = typeof wire === 'string' ? utf8Length(wire) : wire.byteLength
+    if (len > CDN_RELAY_MAX_BYTES) return
+    const wrapped = sealedFor(wire)
+    if (!wrapped) return
+    const ts = Date.now()
+    ;(async () => {
+      const members = (await this._cdnMemberList()).filter((m) => m.encPub && !samePubkey(m.pub, fromPk))
+      /** @type {string[]} */
+      const to = []
+      for (const m of members) if (wrapped.has(await wrapKeyOf(/** @type {string} */ (m.encPub)))) to.push(m.pub)
+      if (!to.length) return
+      const h = await wireHash(wire)
+      await Promise.all(to.map((pub) => store.put({ h, to: recipientKey(pub), app: this.app || null, ts, wire, from: fromPk })))
+    })().catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-keep-failed', error: e }))
+  }
+
+  /**
+   * Lo que llega por un CANAL DIRECTO (socket local, WebRTC, Bluetooth) pasa por lo mismo que lo
+   * del proxio antes de subir a la app: lo del CDN es del transporte y no sube, y lo demás se
+   * apunta como recibido (y se guarda para mis otros aparatos si va también para ellos). Quién es
+   * lo dice el token: en el socket local y en la red local se autenticó; por WebRTC lo dijo su
+   * saludo, y por eso lo que se da por aquí son sobres que solo abre su destinatario.
+   * @param {string} from @param {any} parsed @param {MessageMeta} meta
+   */
+  _deliverDirect (from, parsed, meta) {
+    const fromPk = this._tokenPubkeys.get(from) || null
+    if (isRelay(parsed)) { this._onRelay(from, fromPk, parsed).catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'relay-failed', error: e })); return }
+    if (isRelayAck(parsed)) { this._onRelayAck(from, fromPk, parsed); return }
+    if (parsed && typeof parsed === 'object' && parsed.t === NODE_CLAIM_REQ_TAG) {
+      // La firma lleva el acta de la cuenta (cien KB y más): no cabe en un mensaje directo. Va
+      // sellada por el camino normal, que la parte y elige por dónde.
+      // A la app de quien la pidió: con otra, el proxio la guarda para esa app y no le llega nunca.
+      const app = this._tokenApps.get(from)
+      if (this._isSuperpeer && this._nodeClaim && fromPk && app) {
+        this.sendSealed([fromPk], { t: NODE_CLAIM_TAG, claim: this._nodeClaim }, { app })
+          .catch((e) => this._emit('error', { type: 'superpeer', code: codeOf(e) || 'node-claim-send-failed', error: e }))
+      }
+      return
+    }
+    if (parsed && !(parsed instanceof Uint8Array) && typeof parsed === 'object' && parsed.t === CDN_TAG) {
+      this._onCdn(from, fromPk, parsed)
+      return
+    }
+    // Las apps nativas mandan por el canal directo solo bytes: lo del CDN llega empaquetado.
+    if (parsed instanceof Uint8Array && isPacked(parsed)) {
+      let env = null
+      try { env = unpack(parsed) } catch (_) { env = null }
+      if (env && !isBinSealed(env) && env.t === CDN_TAG) {
+        this._onCdn(from, fromPk, env)
+        return
+      }
+    }
+    const raw = meta?.raw ?? (parsed instanceof Uint8Array ? parsed : null)
+    if (this._accountMembers && raw != null) {
+      this._cdnNoteSeen(raw, fromPk)
+      if (fromPk) this._cdnKeepReceived(raw, fromPk)
+    }
+    this._deliver(from, parsed, { ...meta, fromPubkey: meta?.fromPubkey ?? fromPk })
+  }
+
+  /**
+   * POR LA ESCALERA, también lo del CDN: si con ese aparato hay un canal directo (o se sabe su
+   * token), por el mejor camino abierto, y si no, por su llave y en vivo. Nunca espera a que se
+   * abra un canal: sale por donde se pueda ahora y la conexión mejora por debajo.
+   * @param {string} pub @param {string | null} token @param {string | Uint8Array} wire @param {string | null} app
+   */
+  _cdnSend (pub, token, wire, app) {
+    const t = token || this._directTokenFor(pub, app ?? this.app)
+    if (t) this._sendNow([t], wire)
+    else this._sendByPubkeyRaw([pub], wire, { ephemeral: true, app: app || CDN_APP })
+  }
+
+  /**
+   * Un aparato de mi cuenta acaba de aparecer cerca (red local, esta máquina): se le pregunta en
+   * el acto. Como su `hi` se repite, una vez por minuto como mucho.
+   * @param {string} pub
+   */
+  _cdnAskFound (pub) {
+    if (!this._accountMembers || !this.myPublickey || samePubkey(pub, this.myPublickey)) return
+    const k = recipientKey(pub)
+    const now = Date.now()
+    if (now - (this._cdnFoundAt.get(k) || 0) < CDN_FOUND_MS) return
+    this._cdnFoundAt.set(k, now)
+    this._cdnMembers()
+      .then((mine) => { if (mine.some((m) => samePubkey(m, pub))) return this.cdnAsk([pub]) })
+      .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
+  }
+
+  /**
+   * Apunta que esto ya llegó (su huella), para contestar a un `offer`. Y si vino de otro aparato
+   * de la cuenta, le pregunta al rato qué tiene: es lo que le confirma lo que ya tengo, y lo que
+   * trae lo que se haya perdido por el camino.
+   * @param {unknown} message @param {unknown} fromPk
+   */
+  _cdnNoteSeen (message, fromPk) {
+    if (typeof message !== 'string' && !(message instanceof Uint8Array)) return
+    this._cdnSeenQ = this._cdnSeenQ.then(async () => {
+      this._cdnSeen.add(await wireHash(message))
+      if (this._cdnSeen.size > CDN_SEEN_MAX) this._cdnSeen.delete(/** @type {string} */ (this._cdnSeen.values().next().value))
+    }).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-hash-failed', error: e }))
+    if (typeof fromPk === 'string' && fromPk) this._cdnAskSoon(fromPk)
+  }
+
+  /** @param {string} pk */
+  _cdnAskSoon (pk) {
+    const k = recipientKey(pk)
+    if (this._cdnAskTimers.has(k)) return
+    const timer = setTimeout(() => {
+      this._cdnAskTimers.delete(k)
+      this._cdnMembers()
+        .then((mine) => { if (mine.some((m) => samePubkey(m, pk))) return this.cdnAsk([pk]) })
+        .catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
+    }, CDN_CONFIRM_MS)
+    if (typeof timer === 'object') timer.unref?.()
+    this._cdnAskTimers.set(k, timer)
+  }
+
+  /**
+   * PEDIR a los aparatos de mi cuenta lo que guarden para mí (cdn.js). Se llama solo al
+   * identificarse; una app puede llamarlo cuando quiera (p. ej. al volver al primer plano).
+   * @param {string[]} [pubs] a quiénes; por defecto, a todos los aparatos de la cuenta
+   * @returns {Promise<void>}
+   */
+  async cdnAsk (pubs) {
+    if (!this.myPublickey) throw errorWithCode('cdnAsk: identify first', 'not-identified')
+    const list = pubs || await this._cdnMembers()
+    for (const pub of list) {
+      // Del transporte y efímero: si ese aparato no está, no hay nada que esperar en la cola.
+      // La app del cable es la mía; sin app, `cdn`: lo reciben las conexiones sin app (los
+      // agentes Node, que son los que guardan) y no timbra a ninguna.
+      this._cdnSend(pub, null, JSON.stringify({ t: CDN_TAG, op: 'ask', app: this.app || null }), this.app || null)
+    }
+  }
+
+  /**
+   * Lo que llega del CDN. `fromPk` lo pone el proxio (esa conexión se identificó firmando): es
+   * lo único que dice a quién se le puede dar qué.
+   * @param {string | null} from @param {unknown} fromPk @param {any} m
+   */
+  async _onCdn (from, fromPk, m) {
+    const fail = (/** @type {string} */ code) => this._emit('error', { type: 'cdn', code, from })
+    if (typeof fromPk !== 'string' || !fromPk) return fail('cdn-no-sender')
+    // Por la escalera (`_cdnSend`): a su token por el mejor camino abierto. Entre dos proxios
+    // federados llega sin token (`from: null`): por el canal directo con esa llave si lo hay, y si
+    // no por la llave, efímero (si ya no está, no hay nada que esperar) y a la app que toca.
+    /** @param {string | Uint8Array} wire @param {string | null} app */
+    const sendBack = (wire, app) => this._cdnSend(fromPk, typeof from === 'string' && from ? from : null, wire, app)
+    /** @param {any} msg @param {string | null} app */
+    const reply = (msg, app) => sendBack(JSON.stringify({ t: CDN_TAG, ...msg }), app)
+    try {
+      if (m.op === 'ask') {
+        // Quien no guarda no tiene nada que ofrecer: no es un error, es un aparato que no es CDN.
+        if (!this._cdnStore) return
+        const app = m.app == null ? null : checkApp(m.app)
+        const items = await this._cdnStore.list(recipientKey(fromPk), app)
+        for (let i = 0; i < items.length; i += CDN_MAX_HASHES) {
+          reply({ op: 'offer', h: items.slice(i, i + CDN_MAX_HASHES).map((x) => x.h) }, app)
+        }
+        return
+      }
+      if (m.op === 'offer') {
+        // Solo de un aparato de MI cuenta: lo que se pide luego se pide a quien se le preguntó.
+        const mine = await this._cdnMembers()
+        if (!mine.some((p) => samePubkey(p, fromPk))) return fail('cdn-not-my-device')
+        const hashes = cdnHashes(m.h)
+        if (!hashes) return fail('cdn-bad-offer')
+        await this._cdnSeenQ
+        const want = hashes.filter((h) => !this._cdnSeen.has(h))
+        const have = hashes.filter((h) => this._cdnSeen.has(h))
+        reply({ op: 'reply', want, have }, this.app)
+        return
+      }
+      if (m.op === 'reply') {
+        if (!this._cdnStore) return fail('cdn-not-keeping')
+        const want = cdnHashes(m.want)
+        const have = cdnHashes(m.have)
+        if (!want || !have) return fail('cdn-bad-reply')
+        const to = recipientKey(fromPk)
+        // Lo que ya tiene se olvida. Lo que le falta se le manda TAL CUAL y se sigue guardando
+        // hasta que diga que lo tiene: si este envío se pierde, el próximo `ask` lo vuelve a traer.
+        if (have.length) await this._cdnStore.drop(to, have)
+        for (const h of want) {
+          const it = await this._cdnStore.get(to, h)
+          if (!it) continue
+          // Lo que mandé yo sale tal cual: el proxio ya dice que soy yo. Lo que recibí va dentro
+          // de un `item` con quién lo mandó, o la app lo tomaría por mío.
+          if (!it.from || samePubkey(it.from, this.myPublickey)) sendBack(it.wire, it.app)
+          else reply(typeof it.wire === 'string'
+            ? { op: 'item', from: it.from, app: it.app, w: it.wire }
+            : { op: 'item', from: it.from, app: it.app, b: b64u(it.wire) }, it.app)
+        }
+        return
+      }
+      if (m.op === 'item') {
+        // Lo que otro aparato de MI cuenta recibió para mí. El remitente lo dice él, pero no hace
+        // falta creerle: el sobre lo selló la llave del remitente, y la app lo comprueba.
+        const mine = await this._cdnMembers()
+        if (!mine.some((p) => samePubkey(p, fromPk))) return fail('cdn-not-my-device')
+        if (typeof m.from !== 'string' || !m.from) return fail('cdn-bad-item')
+        /** @type {string | Uint8Array} */
+        let wire
+        if (typeof m.w === 'string') wire = m.w
+        else if (typeof m.b === 'string') {
+          try { wire = unb64u(m.b) } catch (_) { return fail('cdn-bad-item') }
+        } else return fail('cdn-bad-item')
+        const h = await wireHash(wire)
+        await this._cdnSeenQ
+        if (this._cdnSeen.has(h)) return
+        this._cdnSeen.add(h)
+        if (this._cdnSeen.size > CDN_SEEN_MAX) this._cdnSeen.delete(/** @type {string} */ (this._cdnSeen.values().next().value))
+        let parsed = null
+        if (typeof wire === 'string') {
+          try { parsed = JSON.parse(wire) } catch (_) { return fail('cdn-bad-item') }
+        }
+        this._deliver(/** @type {any} */ (null), parsed ?? wire, {
+          raw: wire, timestamp: Date.now(), via: 'cdn',
+          fromPubkey: m.from, cdnFrom: fromPk,
+          queued: true, queuedAt: null
+        })
+        return
+      }
+      fail('cdn-unknown-op')
+    } catch (e) {
+      this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-failed', error: e, from })
+    }
   }
 
   /** `{ app }` para lo firmado (suscribirse al timbre), o nada si esta conexión no dijo cuál. */
@@ -2281,6 +2926,9 @@ export class WebSocketProxyClient {
     this._identifying = entry
     // Un fallo no se reutiliza: el siguiente intento firma otra vez.
     promise.catch(() => { if (this._identifying === entry) this._identifying = null })
+    // Los nodos (buscarlos, o apuntarse siendo uno) empiezan cuando hay identidad: antes no hay
+    // con qué firmar ni a quién saludar.
+    promise.then(() => this._keepSuperpeersSoon(), () => {})
     return promise
   }
 
@@ -2324,6 +2972,8 @@ export class WebSocketProxyClient {
     const msg = { type: 'identify', data, signature }
     if (this.app) msg.app = this.app
     if (!this.inbox) msg.inbox = false
+    // Lo de la cola se acusa cuando ya está en la app (proxio ≥ 1.16.0; uno anterior lo ignora).
+    msg.queueAck = true
     if (cert) msg.cert = cert // "una identidad": el proxy bindea este token también bajo tu maestra M
     // Acta de perfil: el proxy la verifica (va firmada) y bindea también el `profileId`, así
     // escribirle a la PERSONA llega a cualquiera de sus dispositivos. Ver acta-de-perfil.md.
@@ -2337,6 +2987,9 @@ export class WebSocketProxyClient {
     if (this._local && typeof sign === 'function' && data.publickey) this.startLocal({ publickey: data.publickey, sign }).catch(() => {})
     if (this._rtc && data.publickey) done.then(() => this._profileIce()).catch(() => {})
     if (this._accountMembers && data.publickey) done.then(() => this._startLanSignals()).catch(() => {})
+    // Al identificarse se vacía la cola del proxio; DESPUÉS se pregunta a los demás aparatos de la
+    // cuenta qué tienen para mí (cdn.js). Así lo de la cola ya cuenta como «lo tengo».
+    if (this._accountMembers && data.publickey) done.then(() => this.cdnAsk()).catch((e) => this._emit('error', { type: 'cdn', code: codeOf(e) || 'cdn-ask-failed', error: e }))
     // ANUNCIAR LA LLAVE DE CIFRADO, y por detrás. Identificarse es lo que da dirección a
     // esta identidad; anunciar su llave es lo que hace que alguien pueda sellarle sin
     // haberla emparejado antes. Va después y sin bloquear, como TURN: esperar a esto
@@ -2505,56 +3158,280 @@ export class WebSocketProxyClient {
   }
 
   /**
-   * POR EL BUZÓN DEL PERFIL (mailbox.js): el mensaje se cifra con una llave nueva y se sube UNA
-   * vez; a cada destinatario le va por el proxio un aviso sellado para él (URL, llave y hash).
-   * @param {string[]} pks
-   * @param {Measured} m
-   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string }} [opts]
+   * LOS ALMACENES, EN ORDEN, Y SI NO EL PROXIO (dueño, 2026-12-15). Lo grande sin canal directo:
+   *
+   *   1. el TÚNEL del agente (`transport.tunnel()`, remote-agent: un servidor de esta máquina detrás
+   *      de Cloudflare o ngrok), que es gratis;
+   *   2. el BUZÓN del perfil (`transport.mailbox()`, su bucket S3);
+   *   3. el PROXIO en partes, si cabe (25 MB en vivo, 8 MB en la cola);
+   *   4. si nada sirve, `needs-direct-or-config` con lo que dijo cada escalón (`causes`).
+   *
+   * El mensaje se cifra con una llave nueva y se sube UNA vez; a cada destinatario le va por el
+   * proxio un aviso sellado para él (URL, llave y hash). UN ESCALÓN QUE FALLA NO PARA EL ENVÍO: se
+   * dice (`error` con `type: 'transport_step_failed'`) y se prueba el siguiente. Y si después quien
+   * recibe no puede bajarlo, contesta (`mailbox-nack`) y se reenvía desde el escalón siguiente
+   * (`_onMailboxNack`): el túnel se quitó una vez por fallar en silencio, y vuelve con esto.
+   * Un escalón que no está configurado (`no-tunnel`, `no-mailbox`, `no-transport-permission`) se
+   * salta sin avisar: no es un fallo.
+   * @param {string[]} pks @param {any} payload @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} [opts]
+   * @param {number} [from]  el primer escalón que se prueba (índice en `STORE_STEPS`)
+   * @param {Record<string, string | null>} [known]  el token de cada destinatario, si ya se sabe
    */
-  async _sendViaMailbox (pks, m, { peerEncPub, pilar = false, ...opts } = {}) {
-    const transport = this._transport
-    if (typeof transport?.mailbox !== 'function') throw needsDirectOrConfig(m.len, m.bin)
-    // El transporte del perfil existe pero su cajón no tiene buzón (`no-mailbox`, o la bóveda no
-    // dio el cajón: `no-transport-permission`): para quien manda es lo mismo que no tener nada
-    // configurado, y el contrato de eso es `needs-direct-or-config` (las apps lo esperan para
-    // decir «espera un camino directo» en vez de reintentar para siempre). La causa va dentro.
-    const notice = await postToMailbox(/** @type {any} */ (transport), m.whole, { fetchImpl: this._fetch }).catch((/** @type {any} */ e) => {
-      if (e?.code !== 'no-mailbox' && e?.code !== 'no-transport-permission') throw e
-      throw Object.assign(needsDirectOrConfig(m.len, m.bin), { cause: e })
-    })
-    await this.sendSealed(pks, notice, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
+  async _sendViaMailbox (pks, payload, m, { peerEncPub, pilar = false, id, ...opts } = {}, from = 0, known = {}) {
+    const transport = /** @type {any} */ (this._transport)
+    // Sin id no se podría contestar «no pude bajarlo»: se le pone uno.
+    const mid = id || randomId()
+    // EL MISMO MENSAJE OTRA VEZ SUBE DE ESCALÓN (dueño, 2026-12-16: «que se garantice el salto en
+    // falla»). Si la app lo reenvía porque no le acusaron (el aparato está conectado y no lo bajó),
+    // a quien ya se le mandó por un almacén se le manda desde el siguiente: así salta aunque quien
+    // recibe no conteste el «no pude bajarlo» (una versión vieja, o que se cayó a mitad).
+    const prev = from === 0 && id ? this._bigSent.get(id) : undefined
+    if (prev) {
+      const again = pks.filter((pk) => [...prev.pks].some((p) => samePubkey(p, pk)))
+      if (again.length) {
+        const rest = pks.filter((pk) => !again.includes(pk))
+        await this._sendViaMailbox(again, payload, m, { peerEncPub, pilar, id, ...opts }, prev.step + 1, known)
+        if (rest.length) await this._sendViaMailbox(rest, payload, m, { peerEncPub, pilar, id, ...opts }, 0, known)
+        return
+      }
+    }
+    /** @type {any[]} lo que dijo cada escalón que no sirvió */
+    const causes = []
+    let rest = [...pks]
+    for (let i = from; i < STORE_STEPS.length && rest.length; i++) {
+      const step = STORE_STEPS[i]
+      const fn = transport?.[step]
+      if (typeof fn !== 'function') continue
+      const use = rest.filter((pk) => !this._skips(pk, step))
+      if (!use.length) continue
+      let notice
+      try {
+        notice = await postToMailbox({ mailbox: () => fn.call(transport) }, m.whole, { fetchImpl: this._fetch, id: mid, idleMs: this._mailboxIdleMs })
+      } catch (e) {
+        const code = codeOf(e) || `${step}-failed`
+        causes.push(Object.assign(e instanceof Error ? e : new Error(String(e)), { step, code }))
+        if (!NOT_CONFIGURED.has(code)) this._emit('error', { type: 'transport_step_failed', step, code, to: use, id: mid, error: e })
+        continue
+      }
+      await this.sendSealed(use, { ...notice, via: step, rid: this._instanceId }, { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts })
+      this._keepBig(mid, { payload, m, opts: { ...(peerEncPub ? { peerEncPub } : {}), pilar, ...opts }, step: i, pks: use })
+      rest = rest.filter((pk) => !use.includes(pk))
+    }
+    if (rest.length) await this._sendByProxyLast(rest, payload, m, { ...(peerEncPub ? { peerEncPub } : {}), pilar, id: mid, ...opts }, causes, known)
   }
 
+  /**
+   * El último escalón: el proxio en partes, por su token si está conectado (hasta 25 MB) o a la
+   * cola por su llave (hasta 8 MB). Se mira que quepa para TODOS antes de mandar nada.
+   * @param {string[]} pks @param {any} payload @param {Measured} m
+   * @param {{ peerEncPub?: string, pilar?: boolean, ephemeral?: boolean, quiet?: boolean, app?: string, id?: string }} opts
+   * @param {any[]} causes  lo que dijeron los escalones de antes
+   * @param {Record<string, string | null>} known  el token de cada destinatario, si ya se sabe
+   */
+  async _sendByProxyLast (pks, payload, m, opts, causes, known) {
+    const relayMax = m.bin ? RELAY_MAX_BYTES : RELAY_MAX_CHARS
+    const queueMax = m.bin ? QUEUE_MAX_BYTES : QUEUE_MAX_CHARS
+    const where = await Promise.all(pks.map(async (pk) => ({ pk, token: known[pk] || this._directTokenFor(pk, opts.app) || await this.locate(pk, { app: opts.app }) })))
+    if (where.some(({ token }) => m.len > (token ? relayMax : queueMax))) {
+      const e = needsDirectOrConfig(m.len, m.bin)
+      const said = causes.filter((c) => !NOT_CONFIGURED.has(c.code)).map((c) => `${c.step}: ${c.message}`)
+      if (said.length) e.message += ` (${said.join('; ')})`
+      throw Object.assign(e, { causes, ...(causes.length ? { cause: causes[causes.length - 1] } : {}) })
+    }
+    const { peerEncPub, pilar, id, ...rest } = opts
+    for (const { pk, token } of where) {
+      if (token) await this.sendSealedTo(token, payload, { peerPubkey: pk, peerEncPub, pilar, id, waited: true, noStores: true })
+    }
+    const queued = where.filter(({ token }) => !token).map(({ pk }) => pk)
+    if (queued.length) await this._sendSealedByPubkey(queued, payload, m, { peerEncPub, pilar, ...rest })
+  }
+
+  /** ¿Se salta este escalón con este destinatario? (falló hace poco) @param {string} pk @param {string} step */
+  _skips (pk, step) {
+    const until = this._stepSkip.get(`${pk}|${step}`)
+    if (!until) return false
+    if (until > Date.now()) return true
+    this._stepSkip.delete(`${pk}|${step}`)
+    return false
+  }
+
+  /**
+   * Guarda lo enviado por un almacén para poder reenviarlo si quien recibe no lo baja: una hora, y
+   * como mucho `BIG_KEEP_BYTES` entre todos (sale lo más viejo).
+   * @param {string} id @param {{ payload: any, m: Measured, opts: any, step: number, pks: string[] }} e
+   */
+  _keepBig (id, { payload, m, opts, step, pks }) {
+    const now = Date.now()
+    for (const [k, v] of this._bigSent) if (now - v.at > BIG_KEEP_MS) this._bigSent.delete(k)
+    const prev = this._bigSent.get(id)
+    const all = new Set([...(prev && prev.step === step ? prev.pks : []), ...pks])
+    this._bigSent.delete(id)
+    this._bigSent.set(id, { payload, m, opts, step, pks: all, at: now })
+    let total = 0
+    for (const v of this._bigSent.values()) total += v.m.len
+    for (const [k, v] of this._bigSent) {
+      if (total <= BIG_KEEP_BYTES || k === id) break
+      this._bigSent.delete(k)
+      total -= v.m.len
+    }
+  }
+
+  /**
+   * Quien recibió el aviso no pudo bajarlo (`mailbox-nack`): ese escalón se salta con él un rato
+   * y el mensaje se le reenvía desde el siguiente. Si ya no se tiene (pasó la hora, o esta
+   * instancia no lo mandó con este id), se dice: `error` con `type: 'send_failed'`.
+   * @param {string} token  la conexión de quien contesta @param {any} nack @param {MessageMeta} meta
+   */
+  _onMailboxNack (token, nack, meta) {
+    // De otra instancia con la misma llave (otra app del mismo navegador): no es nuestro.
+    if (nack.rid !== this._instanceId) return
+    const from = meta.fromPubkey
+    const big = typeof nack.id === 'string' ? this._bigSent.get(nack.id) : undefined
+    const pk = big ? [...big.pks].find((p) => samePubkey(p, from)) : undefined
+    const step = big ? STORE_STEPS[big.step] : (STORE_STEPS.includes(nack.via) ? nack.via : null)
+    if (step) this._stepSkip.set(`${pk || from}|${step}`, Date.now() + STEP_SKIP_MS)
+    if (!big || !pk) {
+      this._emit('error', { type: 'send_failed', id: nack.id, to: from, step, code: 'mailbox-nack-gone', remoteCode: nack.code })
+      return
+    }
+    big.pks.delete(pk)
+    if (!big.pks.size) this._bigSent.delete(nack.id)
+    this._emit('error', { type: 'transport_step_failed', step, code: nack.code || 'mailbox-failed', to: [pk], id: nack.id, remote: true })
+    this._sendViaMailbox([pk], big.payload, big.m, { ...big.opts, id: nack.id }, big.step + 1, { [pk]: token || null })
+      .catch((e) => this._emit('error', { type: 'send_failed', id: nack.id, to: pk, code: codeOf(e) || 'send-failed', error: e }))
+  }
+
+  /**
+   * DEJARON DE LLEGAR PARTES (Reassembler `onAsk`): se piden las que faltan a quien las selló, por su
+   * conexión si se sabe y si no por su llave (la cola se lo da al volver). La app lo ve en `incoming`
+   * (`asking`: el pedido que va). Sin saber quién selló no hay a quién pedir: se dice.
+   * @param {{ id: string, sender: string, miss: number[], parts: number, got: number, asks: number }} info
+   */
+  _askParts (info) {
+    const seen = this._incoming.get(`${info.sender}|${info.id}`)
+    const pk = seen?.meta?.sealed ? seen.meta.fromPubkey : undefined
+    if (seen) this._emit('incoming', seen.from, { id: info.id, got: info.got, of: info.parts, via: seen.meta.via || 'proxy', asking: info.asks }, seen.meta)
+    if (!seen || !pk) {
+      this._emit('error', { type: 'parts_ask_failed', id: info.id, code: 'no-sender' })
+      return
+    }
+    const ask = { [PARTS_ASK_TAG]: { id: info.id, miss: info.miss } }
+    const sent = seen.from ? this.sendSealedTo(seen.from, ask, { peerPubkey: pk }) : this.sendSealed([pk], ask, { quiet: true })
+    sent.catch((e) => this._emit('error', { type: 'parts_ask_failed', id: info.id, code: codeOf(e) || 'send-failed', error: e }))
+  }
+
+  /**
+   * Me piden partes de algo que mandé: se sellan otra vez para quien las pide y salen, solo si era
+   * su destinatario. Si ya no las tengo (pasó la hora) o no era para él, se dice (`parts_ask_unknown`).
+   * @param {string | null} from @param {any} opened @param {MessageMeta} meta
+   */
+  async _onPartsAsk (from, opened, meta) {
+    const ask = readPartsAsk(opened)
+    const sent = ask ? this._sentParts.get(ask.id) : undefined
+    const pk = meta.fromPubkey
+    const to = sent && pk ? sent.to.find((p) => samePubkey(p, pk)) : undefined
+    if (!ask || !sent || !to) {
+      this._emit('error', { type: 'parts_ask_unknown', from, id: ask?.id, code: !ask ? 'bad-parts-ask' : 'parts-gone' })
+      return
+    }
+    try {
+      const sealPiece = await this._sealerFor(sent.bin, await this.encPubOf(to), to, sent.pilar)
+      for (const i of ask.miss) {
+        if (i >= sent.pieces.length) continue
+        const envelope = await sealPiece(sent.pieces[i])
+        if (from) await this._sendPiece(from, envelope, to, true, true)
+        else this._sendByPubkeyRaw([to], envelope, { keep: true })
+      }
+    } catch (e) {
+      this._emit('error', { type: 'send_failed', id: ask.id, to, code: codeOf(e) || 'send-failed', error: e })
+    }
+  }
+
+  /**
+   * No se pudo bajar un aviso: se le dice a quien lo mandó, para que lo reenvíe por otro escalón.
+   * @param {string} from @param {any} notice @param {MessageMeta} meta @param {unknown} e
+   * @returns {Promise<boolean>} si salió el aviso
+   */
+  async _nackMailbox (from, notice, meta, e) {
+    const pk = meta.fromPubkey
+    if (!pk || !mailboxMessageId(notice) || typeof notice.rid !== 'string') return false
+    const status = /** @type {any} */ (e)?.status
+    try {
+      await this.sendSealedTo(from, { t: MAILBOX_NACK_TAG, id: notice.id, rid: notice.rid, via: notice.via, code: codeOf(e) || 'mailbox-failed', ...(typeof status === 'number' ? { status } : {}) }, { peerPubkey: pk })
+      return true
+    } catch (_) { return false }
+  }
 
   /**
    * Llegó un aviso del buzón: se baja, se comprueba y se entrega como si hubiera llegado por el
    * canal. El aviso llegó sellado: dice quién envía, y trae el hash y la llave de lo bajado.
+   *
+   * LO QUE YA SE TIENE NO SE BAJA OTRA VEZ (dueño, 2026-12-13: «se puso a cargar un archivo
+   * fantasma que creería era uno que ya descargó»). Quien manda reintenta hasta que le acusan, y
+   * cada reintento es otro aviso a otra subida: al abrir la app se bajaba el mismo video una vez
+   * por reintento, con su «recibiendo…», para tirarlo al final por repetido. El aviso trae el id
+   * del mensaje (`id`): si ya se está bajando, se deja; si la app dice que lo tiene (`hasMessage`,
+   * que además lo acusa), también. Un aviso sin id (de antes de la 0.71.0) se baja como siempre.
    * @param {string} from @param {any} notice @param {MessageMeta} meta
    */
   async _fetchMailbox (from, notice, meta) {
+    const mid = mailboxMessageId(notice)
+    if (!mid) return this._downloadMailbox(from, notice, meta)
+    const key = `${meta.senderEncPub || pubkeyKey(meta.fromPubkey || '') || from || ''}|${mid}`
+    // Ya se está bajando (otra copia del mismo aviso): esta se acusa, la otra lleva el archivo.
+    if (this._fetching.has(key)) return true
+    this._fetching.add(key)
+    try {
+      if (await this._hasMessage?.(mid, from, meta)) return true
+      return await this._downloadMailbox(from, notice, meta)
+    } catch (e) {
+      this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'has-message-failed', error: e })
+      return false
+    } finally { this._fetching.delete(key) }
+  }
+
+  /**
+   * @param {string} from @param {any} notice @param {MessageMeta} meta
+   * @returns {Promise<boolean>} true si terminó (entregado, o un aviso que nunca va a bajar); false si
+   *   falló por algo pasajero (la red), y el aviso de la cola no se acusa: vuelve en la próxima conexión.
+   */
+  async _downloadMailbox (from, notice, meta) {
     // LO QUE BAJA TAMBIÉN SE CUENTA (`incoming`), igual que las partes: sin esto, un archivo que
     // venía por el buzón no enseñaba ningún «recibiendo…» hasta llegar entero. En bloques de
     // 64 KiB (MAILBOX_PROGRESS_BLOCK) y no en bytes; el id sale del hash del aviso.
-    const id = `mb-${String(notice.sha256 || '').slice(0, 16)}`
+    const id = `mb-${String(notice.sha256 || notice.parts?.[0]?.sha256 || '').slice(0, 16)}`
     const blocks = (/** @type {number} */ n) => Math.ceil(n / MAILBOX_PROGRESS_BLOCK)
     const of = blocks(Number(notice.size) || 0) || 1
     let last = -1
+    // POR DÓNDE VIENE, para que el chat lo diga (dueño, 2026-12-16: «que explique qué pasa con el
+    // archivo, por qué no llega o cómo va llegando»): 'tunnel' o 'mailbox'.
+    const via = notice.via === 'tunnel' ? 'tunnel' : 'mailbox'
     const progress = (/** @type {number} */ got) => {
       const b = Math.min(blocks(got), of)
       if (b === last || b === of) return
       last = b
-      this._emit('incoming', from, { id, got: b, of }, meta)
+      this._emit('incoming', from, { id, got: b, of, via }, meta)
     }
     progress(0)
     let payload
-    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress }) } catch (e) {
-      this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true }, meta)
-      this._emit('error', { type: 'mailbox_failed', from, code: codeOf(e) || 'mailbox-failed', error: e })
-      return
+    try { payload = await fetchFromMailbox(notice, { fetchImpl: this._fetch, unpack, onProgress: progress, idleMs: this._mailboxIdleMs }) } catch (e) {
+      const code = codeOf(e) || 'mailbox-failed'
+      const status = /** @type {any} */ (e)?.status
+      this._emit('error', { type: 'mailbox_failed', from, code, error: e })
+      // SE LE DICE A QUIEN LO MANDÓ (dueño, 2026-12-15): lo reenvía por el siguiente escalón. Con
+      // eso dicho, este aviso está terminado aunque el fallo fuera pasajero: ya no hace falta que
+      // la cola lo vuelva a dar. Si no se pudo decir, como antes. `retrying` le dice al chat cuál
+      // de los dos: «te lo vuelve a mandar por otro camino» o «no llegó».
+      const told = await this._nackMailbox(from, notice, meta, e)
+      this._emit('incoming', from, { id, got: Math.max(last, 0), of, failed: true, via, code, ...(typeof status === 'number' ? { status } : {}), retrying: told }, meta)
+      if (told) return true
+      return !mailboxTransient(e)
     }
-    this._emit('incoming', from, { id, got: of, of, done: true }, meta)
+    this._emit('incoming', from, { id, got: of, of, done: true, via }, meta)
     // Lo autentica el aviso, que llegó sellado: el hash y la llave venían dentro.
     this._handOpened(from, payload, { ...meta, viaMailbox: true })
+    return true
   }
 
 
@@ -2588,7 +3465,7 @@ export class WebSocketProxyClient {
    * @param {import('./index.js').EnablePushOptions} opts
    * @returns {Promise<PushSubscription>}
    */
-  async enablePush ({ publicKey, sign, vapidPublicKey, registration, swPath, swScope } = /** @type {any} */ ({})) {
+  async enablePush ({ publicKey, sign, account, vapidPublicKey, registration, swPath, swScope } = /** @type {any} */ ({})) {
     if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
       throw new Error('Service Worker is not supported in this environment')
     }
@@ -2621,7 +3498,9 @@ export class WebSocketProxyClient {
       })
     }
     const subJson = typeof sub.toJSON === 'function' ? sub.toJSON() : sub
-    const data = { op: 'push-subscribe', publickey: publicKey, subscription: JSON.stringify(subJson), ts: Date.now(), ...this._appField() }
+    // Con varias cuentas en el navegador, la suscripción es la misma para todas: `account` (el id
+    // local del perfil) vuelve en el timbre, y el aviso abre la que recibió el mensaje.
+    const data = { op: 'push-subscribe', publickey: publicKey, subscription: JSON.stringify(account ? { ...subJson, account } : subJson), ts: Date.now(), ...this._appField() }
     const signature = await normalizeSignature(sign, data)
     await this._request({ type: 'push-subscribe', data, signature }, 'push-subscribed')
     return sub
@@ -2995,45 +3874,10 @@ export class WebSocketProxyClient {
         }
         break
       case 'message': {
-        const { from, message, timestamp, from_publickey, queued, queued_at } = data
-        let parsed = null
-        if (typeof message === 'string') {
-          try { parsed = JSON.parse(message) } catch (_) { parsed = null }
-        }
-        this._traffic.peer('in', 'proxy', { token: from || null, pubkey: from_publickey || this._tokenPubkeys.get(from) || null }, utf8Length(message))
-        // DE QUIÉN ES ESTE TOKEN, dicho por el proxio: `from_publickey` es la llave con la que esa
-        // conexión se identificó (firmado), más fiable que un saludo, que no autentica. Sin esto un
-        // token solo se conocía por el saludo, y si el saludo no llegaba (dos proxios federados) la
-        // política de canal directo (`acceptDirectFrom`) no lo reconocía: la otra punta se quedaba
-        // «negociando WebRTC» para siempre (dueño, 2026-12-06, la tablet con la terminal).
-        if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
-          this._tokenPubkeys.set(from, from_publickey)
-        }
-        if (this._rtc && parsed && parsed.t === RTC_TAG) {
-          // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
-          const rtc = this._rtc
-          if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
-          else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
-          break
-        }
-        // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
-        if (parsed && parsed.t === BLE_TAG) {
-          this._ble?.handleIncoming(from, parsed)
-          break
-        }
-        // El saludo se atiende AQUÍ, antes de `_deliver`: es del transporte y no sube a
-        // la app, así que `requireSealed` no lo ve pasar ni tiene que hacerle una
-        // excepción.
-        if (parsed && parsed.t === HELLO_TAG) {
-          this._onHello(from, parsed)
-          break
-        }
-        this._deliver(from, parsed ?? message, {
-          raw: message, timestamp, via: 'proxy',
-          fromPubkey: from_publickey || null,
-          queued: !!queued,
-          queuedAt: queued_at || null
-        })
+        const { from, message, timestamp, from_publickey, queued, queued_at, qid } = data
+        const ack = this._queueAckFor(qid)
+        try { this._onProxyMessage(from, message, timestamp, from_publickey, queued, queued_at, ack) }
+        finally { ack?.release() }
         break
       }
       case 'disconnected':
@@ -3093,6 +3937,12 @@ export class WebSocketProxyClient {
         })
         this._rejectPending(data)
         break
+      case 'warning':
+        // EL PROXIO AVISA DE ALGO MAL EN LO QUE MANDÓ ESTA PIEZA, sin cortarlo (p. ej. `app-required`:
+        // un mensaje por pubkey que no dice a qué app va). Se dice en la consola para que se arregle.
+        console.warn(`[proxy-client] proxy warning ${data.code || ''}: ${data.message || ''}`)
+        this._emit('warning', { code: data.code || null, message: data.message || '', to: data.to || null, type: data.msgType || null })
+        break
       case 'abuse_notice':
         this._emit('abuse_notice', {
           from: data.from,
@@ -3109,6 +3959,92 @@ export class WebSocketProxyClient {
     }
   }
 
+  /**
+   * Un mensaje que trae el proxio. `ack`: el acuse de la cola, si vino de ella con `qid`; quien
+   * termina después (abrir el sobre, el buzón, las partes) lo retiene (`hold`) y lo suelta al terminar.
+   * @param {string} from @param {any} message @param {any} timestamp @param {any} from_publickey
+   * @param {any} queued @param {any} queued_at @param {QueueAck | null} ack
+   */
+  _onProxyMessage (from, message, timestamp, from_publickey, queued, queued_at, ack) {
+    let parsed = null
+    if (typeof message === 'string') {
+      try { parsed = JSON.parse(message) } catch (_) { parsed = null }
+    }
+    this._traffic.peer('in', 'proxy', { token: from || null, pubkey: from_publickey || this._tokenPubkeys.get(from) || null }, utf8Length(message))
+    // DE QUIÉN ES ESTE TOKEN, dicho por el proxio: `from_publickey` es la llave con la que esa
+    // conexión se identificó (firmado), más fiable que un saludo, que no autentica. Sin esto un
+    // token solo se conocía por el saludo, y si el saludo no llegaba (dos proxios federados) la
+    // política de canal directo (`acceptDirectFrom`) no lo reconocía: la otra punta se quedaba
+    // «negociando WebRTC» para siempre (dueño, 2026-12-06, la tablet con la terminal).
+    if (typeof from === 'string' && from && typeof from_publickey === 'string' && from_publickey && !this._tokenPubkeys.has(from)) {
+      this._tokenPubkeys.set(from, from_publickey)
+    }
+    if (this._rtc && parsed && parsed.t === RTC_TAG) {
+      // En Node la implementación se carga perezosa: una oferta que llega antes la necesita.
+      const rtc = this._rtc
+      if (resolvePeerConnection()) rtc.handleIncoming(from, parsed)
+      else this._prepareWebRTC().then(() => rtc.handleIncoming(from, parsed)).catch(() => {})
+      return
+    }
+    // La señalización del Bluetooth tampoco sube a la app, haya Bluetooth o no.
+    if (parsed && parsed.t === BLE_TAG) {
+      this._ble?.handleIncoming(from, parsed)
+      return
+    }
+    // El saludo se atiende AQUÍ, antes de `_deliver`: es del transporte y no sube a
+    // la app, así que `requireSealed` no lo ve pasar ni tiene que hacerle una
+    // excepción.
+    if (parsed && parsed.t === HELLO_TAG) {
+      this._onHello(from, parsed)
+      return
+    }
+    // El CDN de la cuenta (cdn.js): también del transporte.
+    if (parsed && parsed.t === CDN_TAG) {
+      this._onCdn(from, from_publickey, parsed)
+      return
+    }
+    if (this._accountMembers) {
+      this._cdnNoteSeen(message, from_publickey)
+      if (typeof from_publickey === 'string' && from_publickey) this._cdnKeepReceived(message, from_publickey)
+    }
+    ack?.hold()
+    this._deliver(from, parsed ?? message, {
+      raw: message, timestamp, via: 'proxy',
+      fromPubkey: from_publickey || null,
+      queued: !!queued,
+      queuedAt: queued_at || null,
+      ...(ack ? { queueAck: ack } : {})
+    }).finally(() => ack?.release())
+  }
+
+  /**
+   * El acuse de un mensaje de la cola, una sola vez. Sin `qid` (proxio anterior a 1.16.0, o no vino
+   * de la cola), nada que acusar.
+   * @param {unknown} qid @returns {QueueAck | null}
+   */
+  _queueAckFor (qid) {
+    if (typeof qid !== 'number') return null
+    let holds = 1
+    let over = false
+    return {
+      hold: () => { holds++ },
+      release: () => { if (--holds > 0 || over) return; over = true; this._ackQueued(qid) },
+      keep: () => { over = true }
+    }
+  }
+
+  /** Los acuses salen juntos, en un frame. Si la conexión ya cayó, no salen: el proxio lo vuelve a dar. @param {number} qid */
+  _ackQueued (qid) {
+    this._ackIds.push(qid)
+    if (this._ackTimer) return
+    this._ackTimer = setTimeout(() => {
+      const ids = this._ackIds
+      this._ackIds = []
+      this._ackTimer = null
+      try { this._sendRaw({ type: 'queue-ack', ids }) } catch (_) { /* sin conexión: el proxio lo entrega otra vez */ }
+    }, 50)
+  }
+
   /** ¿Conectado al proxio? Una sola fuente: la lee `_sendRaw` y la escalera (route.decision.js). */
   _proxyOpen () { return !!this.ws && this.ws.readyState === WebSocket.OPEN }
 
@@ -3119,7 +4055,6 @@ export class WebSocketProxyClient {
       throw errorWithCode('WebSocket not connected', 'NOT_CONNECTED')
     }
     if (frame.message instanceof Uint8Array) {
-      this._needBinaryProxy()
       const { message, ...header } = frame
       const bytes = encodeFrame(header, message)
       ws.send(bytes)
@@ -3290,6 +4225,11 @@ function urlBase64ToUint8Array (base64String) {
   const output = new Uint8Array(raw.length)
   for (let i = 0; i < raw.length; i++) output[i] = raw.charCodeAt(i)
   return output
+}
+
+/** Un id al azar, en hexadecimal. */
+function randomId () {
+  return Array.from(globalThis.crypto.getRandomValues(new Uint8Array(12)), (x) => x.toString(16).padStart(2, '0')).join('')
 }
 
 /**

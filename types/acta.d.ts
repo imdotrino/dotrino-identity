@@ -523,6 +523,32 @@ export function canAdopt({ candidate, current }: {
     adopt: boolean;
     reason: string;
 }>;
+/**
+ * ADOPTAR SALTANDO POR LA CADENA DE SELLADORAS. `canAdopt` solo acepta un acta sellada por
+ * alguien que la mía ya nombra selladora; si mientras estuve atrás entró una selladora nueva y
+ * fue ella la que selló la vigente, `canAdopt` dice `unauthorized-sealer` y no hay más camino.
+ * La bóveda manda con la lista de aparatos su `sealerChain`: las actas en las que cambió quién
+ * sella. Cada eslabón tiene que salir de la mía (el primero, por `canAdopt`) o del anterior
+ * (bien firmado, anclado si trae ancla, y sellado por alguien que el anterior autorizaba).
+ *
+ * Devuelve los eslabones que van por delante de `current`, en orden: el último es el acta
+ * desde la que se juzga lo que venga después. Es la misma regla para la bóveda del aparato
+ * (`adoptActaBySealerChain`) y para los agentes (`@dotrino/remote-agent`), y por eso vive aquí.
+ *
+ * @param {{ chain: any, current: Acta }} args
+ * @returns {Promise<{ adopt: true, reason: 'sealer-chain', links: Acta[] } | { adopt: false, reason: string }>}
+ */
+export function canAdoptBySealerChain({ chain, current }: {
+    chain: any;
+    current: Acta;
+}): Promise<{
+    adopt: true;
+    reason: "sealer-chain";
+    links: Acta[];
+} | {
+    adopt: false;
+    reason: string;
+}>;
 export { cleanMachine };
 /**
  * Un miembro del acta: un aparato, un servicio (con `cn`) o la llave de comunicación de una
@@ -764,6 +790,7 @@ declare namespace _default {
     export { VAULT_CN };
     export { isValidCn };
     export { canAdopt };
+    export { canAdoptBySealerChain };
     export { samePubkey };
     export { memberEncPub };
     export { isEncPub };

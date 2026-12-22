@@ -1687,11 +1687,48 @@ export async function canAdopt ({ candidate, current }) {
   return { adopt: false, reason: 'lower-seq' }
 }
 
+/**
+ * ADOPTAR SALTANDO POR LA CADENA DE SELLADORAS. `canAdopt` solo acepta un acta sellada por
+ * alguien que la mía ya nombra selladora; si mientras estuve atrás entró una selladora nueva y
+ * fue ella la que selló la vigente, `canAdopt` dice `unauthorized-sealer` y no hay más camino.
+ * La bóveda manda con la lista de aparatos su `sealerChain`: las actas en las que cambió quién
+ * sella. Cada eslabón tiene que salir de la mía (el primero, por `canAdopt`) o del anterior
+ * (bien firmado, anclado si trae ancla, y sellado por alguien que el anterior autorizaba).
+ *
+ * Devuelve los eslabones que van por delante de `current`, en orden: el último es el acta
+ * desde la que se juzga lo que venga después. Es la misma regla para la bóveda del aparato
+ * (`adoptActaBySealerChain`) y para los agentes (`@dotrino/remote-agent`), y por eso vive aquí.
+ *
+ * @param {{ chain: any, current: Acta }} args
+ * @returns {Promise<{ adopt: true, reason: 'sealer-chain', links: Acta[] } | { adopt: false, reason: string }>}
+ */
+export async function canAdoptBySealerChain ({ chain, current }) {
+  if (!current) return { adopt: false, reason: 'no-current-record' }
+  const links = (Array.isArray(chain) ? chain : [])
+    .filter((/** @type {any} */ a) => a && a.profileId === current.profileId && typeof a.seq === 'number' && a.seq > current.seq)
+    .sort((/** @type {any} */ a, /** @type {any} */ b) => a.seq - b.seq)
+  if (!links.length) return { adopt: false, reason: 'nothing-to-adopt' }
+  const first = await canAdopt({ candidate: links[0], current })
+  if (!first.adopt) return { adopt: false, reason: 'sealer-chain:' + first.reason }
+  for (let i = 1; i < links.length; i++) {
+    const prev = links[i - 1]
+    const a = links[i]
+    const v = await verifyActa({ acta: a, expectedProfileId: current.profileId })
+    if (!v.ok) return { adopt: false, reason: `sealer-chain:link-${i}:${v.reason}` }
+    const anchor = a.sealerAnchor
+    if (anchor && (anchor.seq !== prev.seq || anchor.hash !== await actaHash(prev))) {
+      return { adopt: false, reason: `sealer-chain:link-${i}:not-chained` }
+    }
+    if (!canSeal(prev, a.sealedBy)) return { adopt: false, reason: `sealer-chain:link-${i}:unauthorized-sealer` }
+  }
+  return { adopt: true, reason: 'sealer-chain', links }
+}
+
 export default {
   ACTA_V, CAPS, CAP_SCOPE, genesisActa, actaBody, actaHash, memberId, checkShape, verifySealerChain, accountMismatch, verifySignedBy,
   sealActa, verifyActa, checkVaultReply, applyChanges, makeRenounce, verifyRenounce,
   makeContinuity, verifyContinuity,
   cardBody, makeProfileCard, verifyProfileCard, canAdoptCard, sealersOf, canSeal,
-  effectiveCaps, memberCan, memberCanSign, memberCanScope, memberCanReadSecrets, memberScopes, isService, capScope, cnScope, VAULT_CN, isValidCn, canAdopt,
+  effectiveCaps, memberCan, memberCanSign, memberCanScope, memberCanReadSecrets, memberScopes, isService, capScope, cnScope, VAULT_CN, isValidCn, canAdopt, canAdoptBySealerChain,
   samePubkey, memberEncPub, isEncPub
 }

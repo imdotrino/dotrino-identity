@@ -83,7 +83,10 @@ export const VENDORED = [
       'ble/manager.js', 'ble/wire.js',
       // LAS DECISIONES DE LA ESCALERA (≥ 0.61) y EL SOCKET LOCAL (≥ 0.62): client.js importa las
       // dos. El adaptador de Node (local/node.js) no viaja: la pestaña no abre sockets.
-      'route.decision.js', 'signal.decision.js', 'local/manager.js'],
+      'route.decision.js', 'signal.decision.js', 'local/manager.js',
+      // EL CDN DEL TELÉFONO, EL SUPERPAR, LA ESPERA Y LA NEGOCIACIÓN (≥ 0.80): client.js, index.js
+      // y webrtc.js los importan. cdn-file.js (el disco) no viaja: solo lo carga Node.
+      'cdn.js', 'superpeer.js', 'waiting.js', 'negotiate.decision.js'],
     note: [
       'sealing.js resuelve @dotrino/identity/content de forma PEREZOSA (= ../../content.js',
       'por el import map): solo se carga si de verdad se sella algo.',
