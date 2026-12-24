@@ -22,6 +22,7 @@ import { signDelegationWith } from './capabilities.js'
 import * as Acta from './acta.js'
 import * as Content from './content.js'
 import { syncPeers, stampOf } from './peerSync.js'
+import { hasNote, withoutNote, shareable, takeNotesOut, takeNotesOutOfBook, newerNote } from './privateNotes.js'
 import { assertionBody, cleanScopes, claimsAllowed, ASSERTION_DEFAULT_TTL_MS, ASSERTION_MAX_TTL_MS } from './assertion.js'
 import { pubkeyId as pubkeyIdOf, signWithDevice, keyLabel } from './capabilities.js'
 import { bufToBase64, base64ToBuf, encryptFor, decryptFrom } from './e2e.js'
@@ -690,6 +691,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     if (!volatilePids.has(pid)) rawKv.setItem(CURRENT_STORAGE, pid)
     await peers.setProfile?.(pid, { volatile: volatilePids.has(pid) })
     await initPeerStorage()
+    cleanPeerBook()
     keypair = await loadOrCreateKeypair(); publickeyJwkStr = JSON.stringify(keypair.publicJwk)
     encKeypair = await loadOrCreateEncKeypair(); encPublickeyJwkStr = JSON.stringify(encKeypair.publicJwk)
     const saved = loadMe()
@@ -1855,6 +1857,46 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     catch { return false }
   }
 
+  // ----- la nota privada, fuera de lo firmado (privateNotes.js) -----
+
+  /** Saca del libro abierto las notas que quedaran dentro de un sobre. No necesita la llave. */
+  function cleanPeerBook () {
+    const book = loadPeers()
+    const clean = takeNotesOutOfBook(book)
+    if (clean !== book) setPeersDirect(clean)
+  }
+
+  /**
+   * VUELVE A FIRMAR SIN NOTA la calificación a la que se le quitó. Con la llave de este aparato,
+   * que es con la que firma `setRating`; si está bajo candado no hace nada y se queda pendiente.
+   *
+   * La fecha es la de la original MÁS UN MILISEGUNDO, y no la de ahora: así sustituye a la que
+   * llevaba la nota —en tus aparatos y en quien ya la tenía, que se quedan con la más nueva— y no
+   * le gana a una calificación posterior que hicieras en otro aparato. Lo mismo la ficha.
+   * @param {string} publickey
+   */
+  async function signPendingRating (publickey) {
+    const env = loadPeers()[publickey]?.myRating
+    if (!env || env.signature || typeof env.rating !== 'number' || !keypair?.privateKey) return
+    const signer = publickeyJwkStr
+    const envelope = { subject: publickey, rating: env.rating, notes: '', ratedBy: signer, issuedAt: (Number(env.issuedAt) || 0) + 1 }
+    const signature = await signBytes(masterKey(), new TextEncoder().encode(canonicalStringify(envelope)))
+    // Mientras se firmaba pudo cambiar la ficha, o la cuenta abierta.
+    const book = loadPeers()
+    const rec = book[publickey]
+    if (rec?.myRating !== env || signer !== publickeyJwkStr) return
+    book[publickey] = { ...rec, myRating: { ...envelope, signature }, changedAt: stampOf(rec) + 1 }
+    savePeers(book)
+  }
+
+  /** Todas las pendientes: al arrancar, al abrir el candado y tras traer fichas de otro aparato. */
+  async function signPendingRatings () {
+    if (locked) return
+    try {
+      for (const pk of Object.keys(loadPeers())) await signPendingRating(pk)
+    } catch (e) { console.warn('[identity] could not sign the ratings again without their note:', /** @type {any} */ (e)?.message || e) }
+  }
+
   /** @param {Record<string, any>} localPeers @param {Record<string, any>} remotePeers */
   async function mergePeerMaps (localPeers, remotePeers) {
     const out = { ...localPeers }
@@ -1871,10 +1913,12 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
           for (const e of adopted.endorsements) if (await verifyEndorsement(e)) verified.push(e)
           adopted.endorsements = verified
         }
-        out[pk] = adopted
+        // Se comprueba la firma con la nota puesta (la cubre) y después se saca la nota.
+        out[pk] = takeNotesOut(adopted)
         changed = true
         continue
       }
+      /** @type {Record<string, any>} */
       const merged = { ...a }
       const aSeen = a.lastSeen || 0
       const bSeen = b.lastSeen || 0
@@ -1884,12 +1928,12 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       const newer = stampOf(b) > stampOf(a) ? b : a
       if (newer === b) {
         if (b.nickname !== undefined) merged.nickname = b.nickname
-        if (b.notes !== undefined) merged.notes = b.notes
         if (b.contactNotes !== undefined) merged.contactNotes = b.contactNotes
         if (b.encryptionPubkey) merged.encryptionPubkey = b.encryptionPubkey
         if (typeof b.rating === 'number') merged.rating = b.rating
         if (typeof b.blocked === 'boolean') merged.blocked = b.blocked
       }
+      Object.assign(merged, newerNote(takeNotesOut(a), takeNotesOut(b), newer === b))
       merged.firstSeen = Math.min(a.firstSeen || aSeen || Date.now(), b.firstSeen || bSeen || Date.now())
       merged.lastSeen = Math.max(aSeen, bSeen)
       const changed2 = Math.max(Number(a.changedAt) || 0, Number(b.changedAt) || 0)
@@ -1899,8 +1943,10 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       const aMine = a.myRating
       const bMine = b.myRating
       if (bMine && (!aMine || (bMine.issuedAt || 0) > (aMine.issuedAt || 0))) {
-        if (await verifyEndorsement(bMine)) merged.myRating = bMine
+        // Sin firma es la de un aparato mío al día que aún no pudo volver a firmarla: la firma este.
+        if (!bMine.signature || await verifyEndorsement(bMine)) merged.myRating = bMine
       }
+      if (hasNote(merged.myRating)) merged.myRating = withoutNote(merged.myRating)
       const byRater = new Map()
       for (const e of (a.endorsements || [])) if (e?.ratedBy) byRater.set(e.ratedBy, e)
       for (const e of (b.endorsements || [])) {
@@ -1909,7 +1955,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         if (prev && (prev.issuedAt || 0) >= (e.issuedAt || 0)) continue
         if (await verifyEndorsement(e)) byRater.set(e.ratedBy, e)
       }
-      merged.endorsements = Array.from(byRater.values())
+      merged.endorsements = Array.from(byRater.values(), (e) => (hasNote(e) ? withoutNote(e) : e))
         .sort((x, y) => (y.issuedAt || 0) - (x.issuedAt || 0)).slice(0, 50)
       if (a.queryStats || b.queryStats) {
         merged.queryStats = {
@@ -1967,7 +2013,10 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         console.warn('[vault.sync] Remote keypair differs from local — keeping local keypair.')
       }
     }
-    if (merged.peers && typeof merged.peers === 'object') setPeersDirect(merged.peers)
+    if (merged.peers && typeof merged.peers === 'object') {
+      setPeersDirect(takeNotesOutOfBook(merged.peers))
+      signPendingRatings()
+    }
   }
 
   /** @param {any} local @param {any} remote */
@@ -2398,6 +2447,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         .catch((e) => console.warn('[identity] could not remove expired devices:', e.message))
         .then(() => completeKeyring())
         .catch((e) => console.warn('[identity] could not complete the content key wraps:', e.message))
+      signPendingRatings()
       return { ok: true, locked: false }
     },
     // Poner/cambiar contraseña (requiere estar desbloqueado; cambiar exige la actual vía unlock previo).
@@ -2469,23 +2519,51 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       return upsertPeer(publickey, { nickname: String(nickname || '').slice(0, 40) })
     },
 
-    /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
+    /**
+     * CALIFICAR a alguien: el número se firma y se reparte; la nota se queda en la ficha y no
+     * entra en lo firmado (`privateNotes.js`).
+     *
+     * Dos cosas que las apps ya publicadas mandan sin querer, y que aquí no hacen daño:
+     *   · **Una nota sin calificar** llega como un 0 con nota. Si no había calificación, se guarda
+     *     la nota y no se firma ningún 0. Un 0 sin nota, o sobre una que ya existía, es un 0 de
+     *     verdad y se firma. Quien quiera decirlo sin rodeos: `setPeerNotes`.
+     *   · **Una nota vacía NO borra la que hay.** Es también lo que manda una tarjeta que no la
+     *     vio. Para borrarla está `setPeerNotes(publickey, '')`.
+     * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+     */
     async setRating ({ publickey, rating, notes }) {
-      const r = Math.max(0, Math.min(5, Number(rating) || 0))
-      const safeNotes = typeof notes === 'string' ? notes.slice(0, 500) : ''
-      const issuedAt = Date.now()
-      const envelope = { subject: publickey, rating: r, notes: safeNotes, ratedBy: publickeyJwkStr, issuedAt }
-      const sigBytes = new TextEncoder().encode(canonicalStringify(envelope))
-      const signature = await signBytes(masterKey(), sigBytes)
-      const myRating = { ...envelope, signature }
-      return upsertPeer(publickey, { myRating, rating: r, notes: safeNotes })
+      const prev = loadPeers()[publickey]
+      const note = typeof notes === 'string' ? notes.slice(0, 500) : ''
+      const number = rating == null ? NaN : Number(rating)
+      const noteOnly = Number.isNaN(number) || (number <= 0 && !!note && !prev?.myRating)
+      /** @type {Record<string, any>} */
+      const patch = {}
+      // Con fecha solo si cambia: una app que devuelve la nota que leyó antes no la hace nueva.
+      if (note && note !== prev?.notes) Object.assign(patch, { notes: note, notesAt: Date.now() })
+      if (!noteOnly) {
+        const r = Math.max(0, Math.min(5, number))
+        const envelope = { subject: publickey, rating: r, notes: '', ratedBy: publickeyJwkStr, issuedAt: Date.now() }
+        const signature = await signBytes(masterKey(), new TextEncoder().encode(canonicalStringify(envelope)))
+        Object.assign(patch, { myRating: { ...envelope, signature }, rating: r })
+      }
+      return upsertPeer(publickey, patch)
+    },
+
+    /**
+     * TU NOTA PRIVADA sobre alguien (la de la tarjeta; `''` la borra). No califica ni se firma:
+     * viaja solo con tus contactos, a tu bóveda y a tus aparatos.
+     * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+     */
+    async setPeerNotes ({ publickey, notes }) {
+      if (!publickey) throw new Error('publickey required')
+      const now = Date.now()
+      return upsertPeer(publickey, { notes: String(notes ?? '').slice(0, 500), notesAt: now, changedAt: now })
     },
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async mergeEndorsements ({ subject, endorsements, askerPubkey }) {
       if (!subject || !Array.isArray(endorsements)) return { merged: 0, total: 0 }
-      const peersMap = loadPeers()
-      const existing = peersMap[subject] || { publickey: subject, firstSeen: Date.now() }
+      const existing = loadPeers()[subject] || { publickey: subject, firstSeen: Date.now() }
       const current = Array.isArray(existing.endorsements) ? existing.endorsements : []
       const byRater = new Map()
       for (const e of current) if (e?.ratedBy) byRater.set(e.ratedBy, e)
@@ -2503,11 +2581,15 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         const canonical = canonicalStringify({ subject: s, rating, notes: typeof notes === 'string' ? notes : '', ratedBy, issuedAt })
         const ok = await verifyBytes(ratedBy, new TextEncoder().encode(canonical), signature)
         if (!ok) continue
-        byRater.set(ratedBy, env)
+        // Comprobada la firma, la nota ajena no se guarda (y nada que la firma no cubra tampoco).
+        byRater.set(ratedBy, withoutNote(env))
         merged++
       }
       const all = Array.from(byRater.values()).sort((a, b) => (b.issuedAt || 0) - (a.issuedAt || 0)).slice(0, 50)
-      peersMap[subject] = { ...existing, publickey: subject, endorsements: all, lastSeen: Date.now() }
+      // Sobre la ficha de AHORA: mientras se comprobaban las firmas pudo guardarse una nota o una
+      // calificación de esta misma persona, y escribir la de antes la perdería.
+      const peersMap = loadPeers()
+      peersMap[subject] = { ...(peersMap[subject] || existing), publickey: subject, endorsements: all, lastSeen: Date.now() }
       if (typeof askerPubkey === 'string' && askerPubkey && askerPubkey !== publickeyJwkStr) {
         const askerRecord = peersMap[askerPubkey] || { publickey: askerPubkey, firstSeen: Date.now() }
         const stats = askerRecord.queryStats || { queriesMade: 0, queriesKnown: 0 }
@@ -2520,11 +2602,16 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       return { merged, total: all.length }
     },
 
-    /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
+    /**
+     * LO QUE SE LE CONTESTA A OTRO que pregunta por `subject`. Las apps lo mandan tal cual, así
+     * que de aquí solo sale lo firmado y sin nota. Lo tuyo, con tu nota: `getPeer`.
+     * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+     */
     async getRatingsForSubject ({ subject }) {
-      const p = loadPeers()
-      const r = p[subject]
-      return { mine: r?.myRating || null, endorsements: Array.isArray(r?.endorsements) ? r.endorsements : [] }
+      try { await signPendingRating(subject) } catch (e) { console.warn('[identity] could not sign the rating again without its note:', /** @type {any} */ (e)?.message || e) }
+      const r = loadPeers()[subject]
+      const endorsements = Array.isArray(r?.endorsements) ? r.endorsements : []
+      return { mine: shareable(r?.myRating), endorsements: endorsements.map(shareable).filter((/** @type {any} */ e) => e !== null) }
     },
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
@@ -4129,7 +4216,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         kv.removeItem(ENC_KEY_STORAGE)
       }
       if (peersIn && typeof peersIn === 'object' && Object.keys(peersIn).length) {
-        savePeers({ ...loadPeers(), ...peersIn })
+        savePeers({ ...loadPeers(), ...takeNotesOutOfBook(peersIn) })
       }
       keypair = await loadOrCreateKeypair()
       publickeyJwkStr = JSON.stringify(keypair.publicJwk)
@@ -4139,6 +4226,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         ? { ...meIn, encryptionPubkey: encPublickeyJwkStr }
         : { publickey: publickeyJwkStr, encryptionPubkey: encPublickeyJwkStr, ...(meIn?.nickname ? { nickname: meIn.nickname } : {}) }
       saveMe(newMe)
+      signPendingRatings()
       return { me: newMe }
     }
   }
@@ -4249,6 +4337,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
   }
 
   await initPeerStorage()
+  cleanPeerBook()
 
   const persistedMe = loadMe()
   if (persistedMe && persistedMe.publickey === publickeyJwkStr) {
@@ -4314,7 +4403,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         const here = loadPeers()
         const { merged, changed } = await mergePeerMaps(here, Object.fromEntries(incoming.map((r) => [r.publickey, r])))
         // Fundido en su sitio, sin volver a marcar sucio (sería subirlo otra vez para nada).
-        if (changed) setPeersDirect(merged)
+        if (changed) { setPeersDirect(merged); signPendingRatings() }
       }
     } catch (e) {
       const err = /** @type {any} */ (e)
@@ -4326,6 +4415,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
 
   // ----- gate del candado: TODO handler no exento exige perfil desbloqueado -----
   refreshLockState()
+  signPendingRatings()
   for (const name of Object.keys(handlers)) {
     if (LOCK_EXEMPT.has(name)) continue
     const h = /** @type {Record<string, (params: any) => any>} */ (handlers)
@@ -4352,7 +4442,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     async reloadMasterKey () {
       keypair = await loadOrCreateKeypair()
       publickeyJwkStr = JSON.stringify(keypair.publicJwk)
-      if (keypair?.privateKey) await unsealEncKeypair()
+      if (keypair?.privateKey) { await unsealEncKeypair(); signPendingRatings() }
       return { locked: !keypair?.privateKey }
     },
     sync,

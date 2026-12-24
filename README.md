@@ -68,7 +68,7 @@ const verification = await id.verifyResponse(response)
 if (verification.ok) {
   console.log('peer verificado:', verification.publickey)
   await id.setNickname(verification.publickey, 'Bob de chess')
-  await id.setRating(verification.publickey, 4, 'buen rival')
+  await id.setRating(verification.publickey, 4, 'buen rival')   // la nota es solo tuya: no se firma ni se reparte
 }
 
 const peers = await id.listPeers()
@@ -109,9 +109,10 @@ Inicializa el iframe y resuelve cuando el vault está listo.
 - `id.getPeer(publickey)`
 - `id.setNickname(publickey, nickname)`
 - `id.setBlocked(publickey, blocked)` — **bloquear** (0.108): privado, no se firma ni se publica; viaja con tus contactos (`peer.blocked`) a tu bóveda y tus aparatos. Cada app que recibe mensajes lo respeta.
-- `id.setRating(publickey, rating, notes?)` — produce un envelope firmado y lo guarda como `peer.myRating` (rating 0–5).
-- `id.mergeEndorsements(subject, [signedRatings], askerPubkey?)` — para web-of-trust: valida firmas, dedupea por `(ratedBy, subject)`, cap 50.
-- `id.getRatingsForSubject(subject)` → `{ mine, endorsements }` para responder a un `RATING_QUERY`.
+- `id.setRating(publickey, rating, notes?)` — firma la calificación (0–5) y la guarda como `peer.myRating`. La nota es privada: se queda en `peer.notes` y no entra en lo firmado. Una nota vacía no borra la que hay. Sin número, o con un 0 y una nota sobre alguien a quien no habías calificado, solo se guarda la nota.
+- `id.setPeerNotes(publickey, notes)` — tu nota privada, sin calificar; `''` la borra.
+- `id.mergeEndorsements(subject, [signedRatings], askerPubkey?)` — para web-of-trust: valida firmas, dedupea por `(ratedBy, subject)`, cap 50. Si una trae nota (de un cliente anterior), la nota se tira y la opinión queda sin firma: cuenta aquí y no se reenvía.
+- `id.getRatingsForSubject(subject)` → `{ mine, endorsements }` para responder a un `RATING_QUERY`: solo lo firmado, nunca una nota. **Para enseñar tu nota, lee `getPeer(publickey).notes`.**
 - `id.recordQuery(askerPubkey, subject?)` — contabiliza consultas para el suspicion modifier.
 - `id.listPeers()`, `id.forgetPeer(publickey)`
 
@@ -323,9 +324,10 @@ await id.syncLock()
 
 **Estrategia de merge** (al hacer pull, si remoto tiene cambios):
 - Keypairs ECDSA/ECDH: **nunca se sobreescriben**. Solo se adopta el remoto si local está vacío (primer setup en device nuevo).
-- Contact metadata (nickname, notes, encryptionPubkey, rating): last-writer-wins por `lastSeen`.
-- `myRating`: el envelope firmado con mayor `issuedAt` gana.
-- `endorsements`: unión dedup por `ratedBy`; firmas re-verificadas antes de aceptar.
+- Contact metadata (nickname, encryptionPubkey, rating): last-writer-wins por `lastSeen`.
+- `notes` (tu nota privada): gana la que cambió después (`notesAt`).
+- `myRating`: el envelope con mayor `issuedAt` gana. Si llega con nota (de un aparato sin actualizar), la nota pasa a `notes` y la calificación se vuelve a firmar sin ella.
+- `endorsements`: unión dedup por `ratedBy`; firmas re-verificadas antes de aceptar, y sin notas.
 - Concurrencia: optimistic-lock con `If-Match: <etag>` en Drive. Si 412, pull → merge → push (3 reintentos).
 
 **Trade-off**: si el usuario pierde la passphrase, el blob es irrecuperable. Es coherente con E2E — ni Google ni el desarrollador pueden recuperarlo.

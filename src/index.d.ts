@@ -42,6 +42,7 @@ export interface EncryptRecipient {
   encryptionPubkey: string
 }
 
+/** A rating as it travels: signed, and with no private note (`notes` is always `''`). */
 export interface SignedRating {
   subject: string
   rating: number
@@ -50,6 +51,12 @@ export interface SignedRating {
   issuedAt: number
   signature: string
 }
+
+/**
+ * A rating as it is kept in the book. Without `signature`, a private note was taken out of it:
+ * it counts here and cannot be shown to anyone.
+ */
+export type StoredRating = Omit<SignedRating, 'signature'> & { signature?: string }
 
 export interface QueryStats {
   queriesMade: number
@@ -61,9 +68,12 @@ export interface PeerInfo {
   encryptionPubkey?: string
   nickname?: string
   rating?: number
+  /** Your private note on them (`setRating`, `setPeerNotes`). Never signed nor handed out. */
   notes?: string
-  myRating?: SignedRating | null
-  endorsements?: SignedRating[]
+  /** When `notes` last changed. */
+  notesAt?: number
+  myRating?: StoredRating | null
+  endorsements?: StoredRating[]
   queryStats?: QueryStats
   firstSeen?: number
   lastSeen?: number
@@ -124,7 +134,14 @@ export class Identity {
   setNickname (publickey: string, nickname: string): Promise<PeerInfo>
   /** Private block: not signed, not published; travels with your contacts. */
   setBlocked (publickey: string, blocked: boolean): Promise<PeerInfo>
-  setRating (publickey: string, rating: number, notes?: string): Promise<PeerInfo>
+  /**
+   * Rates someone (signed, 0–5) and keeps `notes` privately in their record. Without a number, or
+   * with a 0 plus a note on someone you had not rated, only the note is saved. An empty note
+   * leaves the current one as it is: use `setPeerNotes` to delete it.
+   */
+  setRating (publickey: string, rating: number | null | undefined, notes?: string): Promise<PeerInfo>
+  /** Your private note on someone, without rating them. `''` deletes it. */
+  setPeerNotes (publickey: string, notes: string): Promise<PeerInfo>
   listPeers (): Promise<PeerInfo[]>
   forgetPeer (publickey: string): Promise<void>
   addContact (input: {
@@ -163,6 +180,7 @@ export class Identity {
     endorsements: SignedRating[],
     askerPubkey?: string | null
   ): Promise<{ merged: number; total: number }>
+  /** What you can answer to someone else's question: only signed ratings, never a private note. */
   getRatingsForSubject (
     subject: string
   ): Promise<{ mine: SignedRating | null; endorsements: SignedRating[] }>

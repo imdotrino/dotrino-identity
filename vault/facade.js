@@ -72,11 +72,18 @@ export class IdentityFacade {
    */
   setBlocked (publickey, blocked) { return this._h('setBlocked', { publickey, blocked }) }
   /**
+   * La nota se guarda en la ficha y no entra en lo firmado; vacía, no borra la que hay.
    * @param {string} publickey
-   * @param {number} rating
-   * @param {string} notes
+   * @param {number | null | undefined} rating  sin número, solo se guarda la nota
+   * @param {string} [notes]
    */
   setRating (publickey, rating, notes) { return this._h('setRating', { publickey, rating, notes }) }
+  /**
+   * Tu nota privada sobre alguien, sin calificar (`''` la borra).
+   * @param {string} publickey
+   * @param {string} notes
+   */
+  setPeerNotes (publickey, notes) { return this._h('setPeerNotes', { publickey, notes }) }
   listPeers () { return this._h('listPeers') }
   /** @param {string} publickey */
   forgetPeer (publickey) { return this._h('forgetPeer', { publickey }) }
