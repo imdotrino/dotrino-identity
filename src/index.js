@@ -13,6 +13,9 @@ import { browserMachine } from '../vault/machine.js'
 
 const DEFAULT_VAULT_URL = 'https://id.dotrino.com/'
 
+/** El idioma que enseña la app (el que eligió la persona), que puede no ser el del navegador. */
+const pageLang = () => document.documentElement.lang || navigator.language
+
 /** @type {Identity | null} */
 let singleton = null
 
@@ -575,7 +578,8 @@ export class Identity {
   async enrollDevice (qr, { label = '', join = 'current', account = null } = {}) {
     // DÓNDE CORRE se mira AQUÍ, en la página, y no dentro del iframe: el iframe no ve si la
     // página es una extensión o la app nativa (`vault/machine.js`).
-    return this._call('vaultPair', { qr, label, join, account, machine: browserMachine() }, 200000)
+    // `lang`: el idioma de la app, para lo que lee la persona si la bóveda no contesta.
+    return this._call('vaultPair', { qr, label, join, account, machine: browserMachine(), lang: pageLang() }, 200000)
   }
 
   /**
@@ -937,7 +941,7 @@ export class Identity {
    * @type {IdentityApi['loginWithPassword']}
    */
   async loginWithPassword ({ address, password, remember = false, label = '', proxyUrl = null } = /** @type {any} */ ({})) {
-    return this._call('loginWithPassword', { address, password, remember, label, proxyUrl }, 60000)
+    return this._call('loginWithPassword', { address, password, remember, label, proxyUrl, lang: pageLang() }, 60000)
   }
 
   /**

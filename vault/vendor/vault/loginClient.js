@@ -86,6 +86,41 @@ function waitFor (transport, from, match, timeoutMs) {
   })
 }
 
+/** Cada cuánto se vuelve a preguntar a un testigo que calla, dentro del mismo plazo total. */
+const ASK_AGAIN_MS = 2_000
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+/**
+ * DE QUIÉN ES ESE TESTIGO Y A QUÉ SE LE SELLA, preguntando varias veces y no una.
+ *
+ * Un testigo del canal puede no contestar: el proxio todavía no ha procesado el cierre de una
+ * sesión que se apagaba (la bóveda dormida, 2026-12-24), el saludo se perdió, o la bóveda se
+ * anunció un instante antes que su llave de cifrado. Con una sola pregunta se esperaba el plazo
+ * entero y se perdía el intento.
+ *
+ * `stillListed` dice si el testigo sigue en el canal: si ya no está, se para con `gone` para que
+ * quien llama vuelva a listar (y despierte a la bóveda).
+ */
+async function peerOf (transport, token, timeoutMs, stillListed) {
+  const until = Date.now() + timeoutMs
+  let cause = null
+  for (;;) {
+    const asked = Date.now()
+    const slice = Math.min(ASK_AGAIN_MS, until - asked)
+    const pub = await transport.whoIs(token, slice)
+    if (pub) {
+      try { return { pub, peerEncPub: await transport.encPubOf(pub) } } catch (e) {
+        if (e?.code !== 'no-encpub') throw e
+        cause = e
+      }
+    }
+    if (stillListed && !(await stillListed())) throw err('no-answer', 'that vault left before answering', { gone: true })
+    await sleep(Math.max(0, asked + slice - Date.now()))
+    if (Date.now() >= until) throw cause || err('no-answer', 'the vault did not say who it is in time')
+  }
+}
+
 /**
  * EL CANAL SELLADO CON ESA BÓVEDA. El canal de la cuenta solo da tokens: se le pregunta al token de
  * quién es (el saludo del pilar, firmado) y se sella a la llave de cifrado que esa identidad
@@ -95,14 +130,12 @@ function waitFor (transport, from, match, timeoutMs) {
  * se guarda ni se vuelve a usar. Si el transporte ya va identificado, no se toca.
  * @returns {Promise<{ pub: string, rek: string, send: (obj: object) => Promise<any>, close: () => void }>}
  */
-async function sealedTo (transport, token, timeoutMs) {
+async function sealedTo (transport, token, timeoutMs, stillListed = null) {
   if (!transport.myPublickey) {
     const once = await makeDeviceKey()
     await transport.identifyAs({ publickey: once.publickey, sign: (data) => signWithDevice({ privateJwk: once.privateJwk, data }) })
   }
-  const pub = await transport.whoIs(token, timeoutMs)
-  if (!pub) throw err('no-answer', 'the vault did not say who it is in time')
-  const peerEncPub = await transport.encPubOf(pub)
+  const { pub, peerEncPub } = await peerOf(transport, token, timeoutMs, stillListed)
   const rk = await makeEncKeypair()
   const close = transport.openWith(rk.privateKey)
   return { pub, rek: rk.encPub, close, send: (obj) => transport.sendSealedTo(token, obj, { peerEncPub, pilar: true }) }
@@ -142,14 +175,19 @@ export async function loginWithPassword ({ transport, address, password, label =
   if (typeof password !== 'string' || !password) throw err('no-password', 'loginWithPassword: password required')
   const { user, code, address: dir } = parseLoginAddress(address)
 
-  let tokens = await transport.list(vaultChannel(code))
+  const channel = vaultChannel(code)
   // UNA BÓVEDA QUE DUERME (la de una Lambda): el proxio la está despertando y lo dice. Se
   // espera a que se anuncie en vez de contestar que esa cuenta no existe.
   const until = Date.now() + WAKE_WAIT_MS
-  while (!tokens.length && tokens.waking && Date.now() < until) {
-    await new Promise((resolve) => setTimeout(resolve, 2000))
-    tokens = await transport.list(vaultChannel(code))
+  const awake = async () => {
+    let found = await transport.list(channel)
+    while (!found.length && found.waking && Date.now() < until) {
+      await sleep(2000)
+      found = await transport.list(channel)
+    }
+    return found
   }
+  let tokens = await awake()
   if (!tokens.length) {
     throw err('no-vault', 'no vault is answering for that address right now: turn yours on, or check the address')
   }
@@ -158,21 +196,26 @@ export async function loginWithPassword ({ transport, address, password, label =
   // uno del freno en la bóveda que lo atiende (`passwordLogins.js`), así que repartir el
   // mismo error entre las réplicas solo sirve para bloquearse en todas a la vez.
   let last = null
-  for (const token of tokens) {
+  const tried = new Set()
+  for (let token = tokens[0]; token; token = tokens.find((t) => !tried.has(t))) {
+    tried.add(token)
+    const stillListed = async () => (await transport.list(channel)).includes(token)
     try {
-      return await oneAttempt({ transport, token, user, code, dir, password, label, timeoutMs, opaque })
+      return await oneAttempt({ transport, token, stillListed, user, code, dir, password, label, timeoutMs, opaque })
     } catch (e) {
       // Se para: son cosas del que entra, y probar con otra bóveda no las arregla.
       if (e?.code === 'login-failed' || e?.code === 'too-many-tries' || e?.code === 'wrong-account' ||
           e?.code === 'bad-blob' || e?.code === 'bad-keys' || e?.code === 'bad-reply') throw e
       last = e   // «esa no atiende inicios de sesión», «no contestó»: quizá la siguiente sí
+      // Se fue del canal: se vuelve a listar, que es además lo que despierta a una dormida.
+      if (e?.gone) tokens = await awake()
     }
   }
   throw last || err('no-vault', 'none of the vaults on that address could let you in')
 }
 
 async function oneAttempt (args) {
-  const vault = await sealedTo(args.transport, args.token, args.timeoutMs)
+  const vault = await sealedTo(args.transport, args.token, args.timeoutMs, args.stillListed)
   try { return await attempt({ ...args, vault }) } finally { vault.close() }
 }
 

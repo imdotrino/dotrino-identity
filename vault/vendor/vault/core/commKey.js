@@ -84,4 +84,26 @@ export function openCommKey (disk) {
   }
 }
 
-export default { openCommKey, COMM_CN, COMM_CAPS }
+/**
+ * QUE EL ACTA NOMBRE LA LLAVE DE COMUNICACIÓN de esta bóveda y diga de quién es (`vault`). A las
+ * llaves que nombra el acta les sellan los aparatos lo que piden: sin ella no pueden pedir nada.
+ * Sella un acta, así que solo se llama con la maestra a mano.
+ * @param {{ identity: any, commKey: ReturnType<typeof openCommKey>, master: string|null }} opts
+ * @returns {Promise<'admitted'|'named'|null>}  qué se selló; `null` si no hizo falta o esta bóveda no sella
+ */
+export async function admitCommKey ({ identity, commKey, master }) {
+  const info = await identity.profileActa?.()
+  if (!info?.acta) return null
+  const pub = await commKey.ensure()
+  if (!info.isMaster) return null
+  const mine = (info.acta.members || []).find((m) => m?.pub === pub)
+  if (mine) {
+    if (mine.vault || !master) return null
+    await identity.setMemberVault({ pub, vault: master })
+    return 'named'
+  }
+  await identity.admitMember({ pub, label: 'esta bóveda', cn: COMM_CN, caps: [...COMM_CAPS], ...(master ? { vault: master } : {}) })
+  return 'admitted'
+}
+
+export default { openCommKey, admitCommKey, COMM_CN, COMM_CAPS }

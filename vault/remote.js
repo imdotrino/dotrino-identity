@@ -195,6 +195,8 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
     // `dev.sign`: la llave vive fuera (el chip del teléfono) y solo se le pide la firma.
     const { signature } = await signWithDevice({ privateJwk: dev.privateJwk, privateKey: dev.privateKey, publickey: dev.publickey, sign: dev.sign, data })
 
+    /** Deja de esperar sin que haya respuesta (el pedido no salió). */
+    let stopWaiting = () => {}
     const enrolled = new Promise((resolve, reject) => {
       let sellando = false
       const off = client.on('message', async (_from, p, meta) => {
@@ -241,8 +243,12 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
       })
       const t = setTimeout(() => { cleanup(); reject(new Error('timeout waiting for approval at the vault')) }, approveTimeoutMs)
       const cleanup = () => { off(); clearTimeout(t) }
+      stopWaiting = cleanup
     })
-    await vault.send({ type: MSG.ENROLL, data, signature })
+    // La espera puede fallar ANTES del `await` de abajo (la bóveda dice que no mientras se manda):
+    // sin esto es un rechazo sin dueño, y en Node tumba el proceso. El error se ve en el `await`.
+    enrolled.catch(() => {})
+    try { await vault.send({ type: MSG.ENROLL, data, signature }) } catch (e) { stopWaiting(); throw e }
     const res = await enrolled
 
     // Camino A: aquí no hay cert que validar — este aparato NO delega su identidad, sigue
@@ -467,9 +473,14 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
       }, timeoutMs)
       const cleanup = () => { off(); clearTimeout(t); clearTimeout(graceTimer) }
     })
+    // La espera puede fallar ANTES del `await` de abajo (el aviso de expulsión, el plazo): sin esto
+    // es un rechazo sin dueño, y en Node tumba el proceso. El error se ve en el `await`.
+    pending.catch(() => {})
     // `quiet`: no despierta a una bóveda dormida (la Nube); si duerme, lo recibe al despertar.
     // SELLADA a cada bóveda de la cuenta: fuera del sobre solo queda a quién va.
-    const sent = await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet })
+    let sent
+    // Si el pedido no salió (no hay a quién sellarle), no hay nada que esperar: se suelta la espera.
+    try { sent = await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet }) } catch (e) { fail(e); throw e }
     expected = Math.max(1, sent?.sealed || 1)
     if (errors.length >= expected) fail(vaultError(errors[errors.length - 1]))
     return await pending

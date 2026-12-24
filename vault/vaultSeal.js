@@ -127,6 +127,9 @@ export function acceptReply ({ meta, local = false }) {
   return local || !!meta?.sealed
 }
 
+/** Cada cuánto se repite el saludo a una bóveda que calla, dentro del mismo plazo total. */
+const GREET_AGAIN_MS = 2_000
+
 /**
  * EMPEZAR A EMPAREJARSE SIN DECIR NADA EN CLARO. El aparato no conoce todavía a la bóveda: lo que
  * comparten es la invitación. El saludo va cerrado con ella (`sealInvite`) y lleva dentro la llave
@@ -179,8 +182,18 @@ export async function greetVault (client, qr, { timeoutMs = 15000 } = {}) {
         })
       })
       const t = setTimeout(() => { done(); reject(withCode('the vault did not answer: the invitation may have expired, or the vault needs an update', 'vault-no-reply')) }, timeoutMs)
-      const done = () => { off(); clearTimeout(t) }
-      try { target ? client.send(target, greeting) : client.sendByPubkey(qr.iss, greeting, { app: 'vault' }) } catch (e) { done(); reject(e) }
+      const done = () => { off(); clearTimeout(t); clearInterval(again) }
+      // SE REPITE DENTRO DEL MISMO PLAZO: el saludo se pierde si la bóveda se está apagando o
+      // reconectando. Es el mismo sobre cerrado, y contestarlo dos veces no cambia nada en la bóveda.
+      // Las repeticiones por llave van `ephemeral`: la primera ya queda en la cola y la despierta.
+      const greet = (repeat = false) => {
+        try {
+          if (target) client.send(target, greeting)
+          else client.sendByPubkey(qr.iss, greeting, { app: 'vault', ...(repeat ? { ephemeral: true } : {}) })
+        } catch (e) { done(); reject(e) }
+      }
+      const again = setInterval(() => greet(true), GREET_AGAIN_MS)
+      greet()
     })
     return {
       iss: body.iss,

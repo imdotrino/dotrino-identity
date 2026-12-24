@@ -48,7 +48,7 @@ import { isInviteSealed } from '@dotrino/proxy-client'
 import { makeSealer } from './sealer.js'
 import { BACKUP_VERSION, PASSWORDS_DRAWER, wants, assertSelected, planImport, resolvePlan, writesOf } from './backup.js'
 import { openSealKeys } from './sealKey.js'
-import { openCommKey, COMM_CN, COMM_CAPS } from './commKey.js'
+import { openCommKey, admitCommKey, COMM_CN } from './commKey.js'
 import { seal } from '../sealed.js'
 import { MSG, SCOPE, secretsScope, drawerChainScope, isValidSecretsNs, VAULT_PROTOCOL, VAULT_SPEAKS, SEALED_REQUEST_TYPES } from '../protocol.js'
 import { sha256Hex } from './sha256.js'
@@ -634,23 +634,13 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
 
   async function ensureCommKeyInActa () {
     try {
-      const info = await identity.profileActa?.()
-      const acta = info?.acta
-      if (!acta || isLocked() || identity.masterLocked) return false
-      const pub = await commKey.ensure()
-      const mine = (acta.members || []).find((m) => m?.pub === pub)
-      if (!info?.isMaster) return false
+      if (isLocked() || identity.masterLocked) return false
       // DE QUÉ BÓVEDA ES (`vault`: esta maestra). Con dos bóvedas en la cuenta es lo único que
       // deja a la consola escribirle a una sola. A la llave que entró antes del campo se le pone.
-      if (mine) {
-        if (mine.vault || !master) return false
-        await identity.setMemberVault({ pub, vault: master })
-        log('[vault] the record now says which vault this communication key speaks for')
-        return true
-      }
-      await identity.admitMember({ pub, label: 'esta bóveda', cn: COMM_CN, caps: [...COMM_CAPS], ...(master ? { vault: master } : {}) })
-      log('[vault] this vault is now a member of its own record: it talks with its own key, not the master one')
-      return true
+      const sealed = await admitCommKey({ identity, commKey, master })
+      if (sealed === 'named') log('[vault] the record now says which vault this communication key speaks for')
+      if (sealed === 'admitted') log('[vault] this vault is now a member of its own record: it talks with its own key, not the master one')
+      return !!sealed
     } catch (e) {
       log('[vault] could not put the communication key in the record:', e.message)
       return false
@@ -5233,6 +5223,14 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // Alcanzable ≠ corriendo: si el proxio rechazó el `identify` esta bóveda está viva y
     // nadie puede hablarle. Lo mira `status` (ver `manager.js`, `summary`).
     isIdentified,
+    /**
+     * Qué corre cada miembro que ya habló, sin nombres ni llaves: es para contar en `status`, que
+     * también contesta con el perfil cerrado.
+     */
+    runningNow: () => (actaCache?.members || []).flatMap((m) => {
+      const v = versionDe(m.pub)
+      return v ? [{ product: v.product, version: v.version, compatible: v.compatible, os: machineOf(m.pub, actaCache)?.os || null }] : []
+    }),
     // Lo que la puerta descartó (`gate.js`): desconocidos y pedidos de entrar frenados.
     gateStats: () => gate.stats(),
     // Se expone para poder PROBAR que una respuesta que no cabe no mata la conexión: es el

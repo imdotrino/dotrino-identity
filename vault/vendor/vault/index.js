@@ -33,6 +33,7 @@ import { createEnrollDesk, deviceIdOf, DEVICE_TTL_MS, FRESH_WINDOW_MS } from './
 // local se queda corta, el dispositivo deja de handle mensajes sin que nadie lo note.
 import { MSG, SCOPE } from './protocol.js'
 import { createSealedChannels } from './sealedChannels.js'
+import { openCommKey, admitCommKey } from './core/commKey.js'
 // El canal donde se anuncia esta cuenta y la huella que lo nombra: la MISMA pieza que usa
 // el daemon y que lee quien entra con usuario y contraseña. Un canal que se escriba distinto
 // en cada bóveda no es el mismo canal.
@@ -56,6 +57,11 @@ export { deviceIdOf }
  * @param {string} [opts.proxyUrl='wss://proxy.dotrino.com']
  * @param {import('@dotrino/proxy-client').WebSocketProxyClient} [opts.client]  solo para las pruebas: un
  *   transporte de mentira con la forma del cliente del proxio. Sin él, se abre el del ecosistema.
+ * @param {any} [opts.disk]  dónde se guarda la LLAVE DE COMUNICACIÓN de esta bóveda (la interfaz de
+ *   `core/disk.js`; en Node, `nodeDisk(dir)` de `@dotrino/vault/node`). Con él, la bóveda se nombra
+ *   en su acta y sus aparatos pueden pedirle cosas selladas. Sin él se emparejan, pero no pueden
+ *   renovar, listar ni pedir firmas (`vault-unsealable`), y se avisa. No se estrena una llave por
+ *   arranque: cada una sellaría un acta nueva.
  * @param {object} [opts.logins]  escritorio de `createLoginDesk` (`./password-logins`) para
  *   ENTRAR CON USUARIO Y CONTRASEÑA. Lo monta quien levanta esta bóveda, porque en el
  *   navegador no hay archivos y el estado tiene que guardarlo él. Sin él, esta bóveda
@@ -65,7 +71,7 @@ export { deviceIdOf }
  *   loginRegisterBegin, loginRegisterFinish, loginBegin, loginEnd, closeLogin,
  *   clearLoginBlock, removeLogin, onPendingChange, onAdopted, close }
  */
-export async function startDeviceVault (identity, { proxyUrl, client: injectedClient, logins = null } = {}) {
+export async function startDeviceVault (identity, { proxyUrl, client: injectedClient, disk = null, logins = null } = {}) {
   const iss = identity.me?.publickey
   if (!iss) throw new Error('no identity: create/unlock your identity before using this device as a vault')
   const proxy = proxyUrl || 'wss://proxy.dotrino.com'
@@ -99,10 +105,17 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     return cert
   }
 
+  const commKey = disk ? openCommKey(disk) : null
+  if (commKey) await commKey.ensure()
+  else console.warn('[device-vault] no disk for a communication key: devices can pair, but they cannot renew, list or ask for signatures')
+
   // `client` inyectado: solo para las pruebas (transporte de mentira). En producción se
   // levanta el del ecosistema — no hay otro transporte.
   const client = injectedClient || await (async () => {
-    const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
+    const { WebSocketProxyClient, makeEncKeypair } = await import('@dotrino/proxy-client')
+    // CON QUÉ SE ABRE LO QUE NOS SELLAN. Sin este par nadie nuevo puede emparejarse: el saludo no
+    // dice a qué llave sellarle a esta bóveda, y sin sellar no sale nada (`vault-unsealable`).
+    const enc = commKey ? await commKey.encKeypair() : await makeEncKeypair()
     // LA ESCALERA COMPLETA (CLAUDE.md, regla dura 2026-12-08): WebRTC siempre encendido (en Node
     // el pilar carga `@dotrino/webrtc` si está; si no, sigue sin él, y no poder negociar no es un
     // fallo), Bluetooth y red local. Solo negocia canal directo un MIEMBRO del acta: el token se
@@ -111,6 +124,7 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
       url: proxy, autoReconnect: true,
       maxReconnectAttempts: 100000, reconnectDelay: 4000,
       bluetooth: true, lan: true,
+      myEncPub: enc.encPub, myEncPrivateKey: enc.privateKey,
       acceptDirectFrom: (/** @type {string} */ token) => {
         const pk = c.pubkeyOfToken(token)
         return !!pk && memberPubs.some((p) => samePubkey(p, pk))
@@ -143,11 +157,24 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     }
   }
 
+  /** El acta, si nombra la llave de comunicación de esta bóveda (se la pone si puede sellar). */
+  const namedInActa = async () => {
+    if (!commKey) return null
+    await admitCommKey({ identity, commKey, master: iss })
+    const acta = (await identity.profileActa?.())?.acta || null
+    if ((acta?.members || []).some((m) => m?.pub === commKey.pub())) return acta
+    console.warn('[device-vault] the record does not name the communication key and this vault cannot seal it: identifying with the account key')
+    return null
+  }
+
   const identify = async () => {
     if (!client.token) return
     // El sobre lo arma el pilar (`identifyAs`), que le pone el destinatario.
+    const acta = await namedInActa()
+    // Con la llave de comunicación, y el acta que la nombra: es a la que sellan sus aparatos.
+    if (acta) await client.identifyAs({ publickey: commKey.pub(), sign: (d) => commKey.sign(d), acta })
     // Sin papel: la llave con la que se identifica ES la de la cuenta, y no hay nada que probar.
-    await client.identifyAs({ publickey: iss, sign: (d) => identity.signData(d) })
+    else await client.identifyAs({ publickey: iss, sign: (d) => identity.signData(d) })
     await announce()
   }
   await identify()
@@ -198,7 +225,11 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
       try { return (await client.requestPairingCode())?.code || null }
       catch (_) { return null }
     },
-    onAdopted: (info) => { try { _onAdopted(info) } catch (_) {} },
+    onAdopted: (info) => {
+      // El acta es otra: hay que nombrarse en ella y volver a identificarse.
+      if (commKey) identify().catch((e) => console.warn('[device-vault] could not identify after adopting the account:', e?.message || e))
+      try { _onAdopted(info) } catch (_) {}
+    },
     onPendingChange: () => _onPendingChange()
   })
 

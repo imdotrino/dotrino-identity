@@ -17,6 +17,7 @@ import { keyLabel } from './capabilities.js'
 import { originPolicy } from './originPolicy.js'
 import { withExternalKeys, appBridge } from './externalKeys.js'
 import { nativeBackends } from './nativeStore.js'
+import { oldVaultText } from './oldVaultText.js'
 import { useBackend as usePeerBackend } from './peerStore.js'
 
 ;(async () => {
@@ -608,7 +609,7 @@ import { useBackend as usePeerBackend } from './peerStore.js'
       // de este aparato»— no tenía más remedio que emparejarla por su texto: se traduce o se
       // reescribe y deja de funcionar sin que nadie se entere.
       reply({
-        error: e?.message || String(e),
+        error: oldVaultText({ method, code: e?.code, lang: params?.lang || navigator.language }) || e?.message || String(e),
         ...(e?.code ? { code: e.code } : {}),
         ...(e?.detail ? { detail: e.detail } : {}),
         // El MOTIVO de un rechazo de la bóveda (`expired`, `revoked`, `acta`…): sin él, «la
