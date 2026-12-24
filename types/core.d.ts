@@ -88,17 +88,42 @@ export function createIdentityCore({ kv: hostKv, peers, makeSync, keyStore: host
         setBlocked({ publickey, blocked }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
         /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
         setNickname({ publickey, nickname }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
-        /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
+        /**
+         * CALIFICAR a alguien: el número se firma y se reparte; la nota se queda en la ficha y no
+         * entra en lo firmado (`privateNotes.js`).
+         *
+         * Dos cosas que las apps ya publicadas mandan sin querer, y que aquí no hacen daño:
+         *   · **Una nota sin calificar** llega como un 0 con nota. Si no había calificación, se guarda
+         *     la nota y no se firma ningún 0. Un 0 sin nota, o sobre una que ya existía, es un 0 de
+         *     verdad y se firma. Quien quiera decirlo sin rodeos: `setPeerNotes`.
+         *   · **Una nota vacía NO borra la que hay.** Es también lo que manda una tarjeta que no la
+         *     vio. Para borrarla está `setPeerNotes(publickey, '')`.
+         * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+         */
         setRating({ publickey, rating, notes }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
+        /**
+         * TU NOTA PRIVADA sobre alguien (la de la tarjeta; `''` la borra). No califica ni se firma:
+         * viaja solo con tus contactos, a tu bóveda y a tus aparatos.
+         * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+         */
+        setPeerNotes({ publickey, notes }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
         /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
         mergeEndorsements({ subject, endorsements, askerPubkey }: HandlerParams): Promise<{
             merged: number;
             total: number;
         }>;
-        /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
+        /**
+         * LO QUE SE LE CONTESTA A OTRO que pregunta por `subject`. Las apps lo mandan tal cual, así
+         * que de aquí solo sale lo firmado y sin nota. Lo tuyo, con tu nota: `getPeer`.
+         * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
+         */
         getRatingsForSubject({ subject }: HandlerParams): Promise<{
-            mine: any;
-            endorsements: any[];
+            mine: import("./privateNotes.js").StoredRating & {
+                signature: string;
+            };
+            endorsements: (import("./privateNotes.js").StoredRating & {
+                signature: string;
+            })[];
         }>;
         /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
         recordQuery({ askerPubkey, subject }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;

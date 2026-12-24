@@ -273,6 +273,14 @@ export class Identity {
     return this._call('setRating', { publickey, rating, notes })
   }
 
+  /**
+   * Tu nota privada sobre alguien, sin calificar. `''` la borra.
+   * @type {IdentityApi['setPeerNotes']}
+   */
+  async setPeerNotes (publickey, notes) {
+    return this._call('setPeerNotes', { publickey, notes })
+  }
+
   /** @type {IdentityApi['listPeers']} */
   async listPeers () {
     return this._call('listPeers')
