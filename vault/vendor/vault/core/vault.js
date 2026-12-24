@@ -22,6 +22,7 @@ import { shouldNotifyRevoked } from '../revocation.js'
 import { identitySealing } from '@dotrino/passmanager'
 import { createTransport, masterPubkeyOf } from './transport.js'
 import { startSealersPublisher } from './sealers.js'
+import { createSealedChannels } from '../sealedChannels.js'
 import { openStore } from './store.js'
 import { openThreadStore, STORE_READ_METHODS, PROFILE_EDIT_METHODS } from './threadStore.js'
 import { createSiblingBackup } from './siblingBackup.js'
@@ -43,12 +44,13 @@ import { loadManifest, brokenOf } from '@dotrino/roadmap'
 import { createApprovals, createGrants, lastApproverGone, PENDING_TTL_MS, GRANT_TTL_MS, UPDATE_TTL_MS } from './approvals.js'
 import { sanitizeContext, commandFingerprint, commandLine } from '../procContext.js'
 import { makeContentKey, encryptWithCek, wrapForMember } from '@dotrino/identity/content'
+import { isInviteSealed } from '@dotrino/proxy-client'
 import { makeSealer } from './sealer.js'
 import { BACKUP_VERSION, PASSWORDS_DRAWER, wants, assertSelected, planImport, resolvePlan, writesOf } from './backup.js'
 import { openSealKeys } from './sealKey.js'
 import { openCommKey, COMM_CN, COMM_CAPS } from './commKey.js'
 import { seal } from '../sealed.js'
-import { MSG, SCOPE, secretsScope, drawerChainScope, isValidSecretsNs, VAULT_PROTOCOL, VAULT_SPEAKS, SEALED_REQUEST_TYPES, unsealedRequestsAllowed, UNSEALED_REQUESTS_UNTIL_TEXT } from '../protocol.js'
+import { MSG, SCOPE, secretsScope, drawerChainScope, isValidSecretsNs, VAULT_PROTOCOL, VAULT_SPEAKS, SEALED_REQUEST_TYPES } from '../protocol.js'
 import { sha256Hex } from './sha256.js'
 import { sealHead, ANCHOR_EVERY_MS, ANCHOR_FIRST_MS } from './logAnchor.js'
 import { createGate } from './gate.js'
@@ -85,6 +87,7 @@ const ANNOUNCE_MAX_BYTES = RELAY_MAX_CHARS
  * @property {string} [wakeUrl]
  * @property {(info: { type: string, pub: string|null }) => void} [onActivity]
  * @property {number} [noticeGroupMs]
+ * @property {number} [sealedChannelsMax]
  * @property {object} [opaque]
  * @property {boolean} [servePasswords]
  * @property {import('@dotrino/proxy-client').WebSocketProxyClientOptions['bluetooth']} [bluetooth]
@@ -108,6 +111,7 @@ const ANNOUNCE_MAX_BYTES = RELAY_MAX_CHARS
  *   wakeUrl           la URL que despierta a esta bóveda si no vive conectada (opcional, `lambda/`)
  *   onActivity()      llega un mensaje del proxio (opcional; la Lambda mide con esto su inactividad)
  *   noticeGroupMs     cuánto se agrupan los avisos de cambio
+ *   sealedChannelsMax cuántos canales sellados se recuerdan a la vez (opcional; 5000)
  *   opaque            el servidor de OPAQUE, si no vale el del paquete (opcional)
  *   servePasswords    `false`: el almacén de contraseñas lo atiende quien monta la bóveda,
  *                     con la política de aquí (`passwordsNeedApproval`/`approvePasswordRequest`)
@@ -652,10 +656,31 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       return false
     }
   }
+  /**
+   * QUE EL ACTA LLEVE SU CREDENCIAL DE RUTA (`acta.route`), que es lo que ve el proxio en vez del
+   * acta. La pone quien sella, así que un acta de antes no la tiene y la bóveda (y cada aparato)
+   * seguiría enseñándole el acta entera. Se sella una nueva, sin cambiar a nadie; con el perfil
+   * cerrado no se puede, y se dice: basta abrirlo una vez.
+   */
+  async function ensureRouteInActa () {
+    try {
+      const info = await identity.profileActa?.()
+      const acta = info?.acta
+      if (!acta || !info.isMaster || acta.route?.seq === acta.seq) return false
+      if (isLocked() || identity.masterLocked) {
+        log('[vault] this record has no route credential, so the proxy still gets the whole record: unlock this profile once and it stops')
+        return false
+      }
+      const r = await identity.rotateSealKey()
+      log(`[vault] route credential sealed in record #${r.seq}: the proxy no longer needs the record`)
+      return true
+    } catch (e) { log('[vault] could not seal the route credential:', e.message); return false }
+  }
   // Lo que se selló aquí se anuncia cuando ya hay transporte (más abajo): sin el aviso, la otra
   // bóveda de la cuenta no se entera y las dos acaban con actas distintas del mismo número.
   const sealKeyAtStart = await ensureOwnSealKey()
   const commSealedAtStart = await ensureCommKeyInActa()
+  const routeSealedAtStart = await ensureRouteInActa()
 
   // `announce`: el canal de ESTA cuenta, para que una máquina prestada —que no tiene
   // ninguna llave y solo sabe la dirección `nombre@AB12-CD34-EF56`— pueda encontrar a quien
@@ -665,6 +690,46 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     bluetooth: platform.bluetooth || null, lan: !!platform.lan, local: !!platform.local
   })
 
+  /**
+   * LO QUE LA BÓVEDA MANDA SIN QUE SE LO PIDAN SALE SELLADO, o no sale (dueño, 2026-12-23: «Nada
+   * tiene que pasar claro el próximo. Nunca.»). Un aviso no contesta a nada, así que no trae la
+   * llave de un solo uso de una petición: se sella a la llave de cifrado del aparato.
+   *
+   * CUÁL. La que nombra el ACTA, que no cambia de una sesión a otra: el aviso puede esperar un
+   * día en la cola y lo tiene que abrir quien encienda mañana. Quien no tiene llave en el acta
+   * (la de comunicación de otra bóveda, un replicador) la anuncia firmada en el proxio. A quien
+   * ya salió del acta se le busca en las anteriores.
+   */
+  const lastEncPub = new Map()
+  async function encPubFor (pub, record = null) {
+    const inActa = (a) => (a?.members || []).find((m) => m.pub === pub)?.encPub || null
+    const acta = record || (await identity.profileActa?.().catch(() => null))?.acta || null
+    const now = inActa(acta)
+    if (now) return now
+    try {
+      const announced = await client.encPubOf(pub)
+      lastEncPub.set(pub, announced)
+      return announced
+    } catch (e) {
+      if (lastEncPub.has(pub)) return lastEncPub.get(pub)
+      const past = (await identity.recentActas?.({ count: SIBLING_ACTAS }).catch(() => null))?.actas || []
+      for (const a of [...past].reverse()) { const k = inActa(a); if (k) return k }
+      throw Object.assign(new Error(`no encryption key to seal it with (${e.message})`), { code: e.code || 'no-encpub' })
+    }
+  }
+
+  /**
+   * Un aviso SELLADO a un aparato. Lanza si no hay a qué sellarlo: quien llama lo dice.
+   * `ring`: el asunto del timbre, ya cifrado; va en el sobre de fuera, porque al teléfono apagado
+   * se lo lleva el push y no el mensaje.
+   * @param {string} pub @param {object} obj
+   * @param {{ record?: any, ring?: any, quiet?: boolean, app?: string }} [opts]
+   */
+  async function tell (pub, obj, { record = null, ring = null, ...opts } = {}) {
+    const peerEncPub = await encPubFor(pub, record)
+    await client.sendSealed([pub], obj, { peerEncPub, pilar: true, ...opts, ...(ring ? { ring } : {}) })
+  }
+
   // El registro público de cadenas de selladores: deposita, si hay a dónde, los eslabones
   // que le dicen a un tercero si esta cuenta sigue sellada por quien él cree. Ver
   // `sealers.js` — es una comodidad para quien lee, nunca una dependencia de la bóveda.
@@ -673,6 +738,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   // Estrenar la llave de sellado ES un acta nueva, y un acta nueva se anuncia: sin esto la
   // #61 del PC de Seyacat no salió de su máquina y la Lambda siguió en la #59 (2026-10-26).
   else if (sealKeyAtStart) await notifyMembers('sealkey')
+  else if (routeSealedAtStart) await notifyMembers('route')
   // Y AL ARRANCAR, EL ACTA A LAS HERMANAS (`docs/replicas.md` §11.4: «primero se ponen de
   // acuerdo»). Una bóveda que estuvo apagada no sabe si se perdió un anuncio; mandar la suya
   // a las demás cuesta un mensaje callado por hermana, y la que va por detrás se pone al día.
@@ -709,61 +775,32 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    */
   const channels = new Map()
 
+  // La respuesta a una petición sellada vuelve sellada (`sealedChannels.js`). Si el canal ya no
+  // está, la respuesta a un pedido aprobado sale sellada por la cola del aparato (`replyLate`).
+  const { open: sealedChannel } = createSealedChannels({ client, channels, max: Number(platform.sealedChannelsMax) || undefined, log })
   /**
-   * LA RESPUESTA A UNA PETICIÓN SELLADA VUELVE SELLADA (`docs/sealed-requests.md`).
+   * LO QUE SE CONTESTA TARDE (cuando alguien aprueba, minutos u horas después) vuelve por el
+   * canal por el que se preguntó, y si ese canal ya no está —se poda por antigüedad y por
+   * cantidad— sale SELLADO a la llave de un solo uso de aquella petición (`rek`), por la cola del
+   * aparato. Antes salía entonces EN CLARO por esa cola: quien opera el proxio leía el nombre del
+   * cajón y el aparato, y el cliente, que solo acepta lo sellado, seguía esperando (2026-12-23).
    *
-   * El aparato mete en lo firmado una llave de un solo uso (`data.rek`), y a esa llave se le
-   * sella todo lo que se le conteste a ESA petición. Se hace con un canal más de `channels`
-   * —como el socket local—, así que ningún mostrador tiene que saber nada: contesta a `from`
-   * como siempre y el canal sella. El canal es por conexión Y llave: dos peticiones por la
-   * misma conexión con llaves distintas no se pisan, y un tercero que escriba «desde» ese
-   * token con otra llave se lleva su propio canal, no el del aparato.
-   *
-   * Viven lo que puede tardar la respuesta más lenta (un pedido que espera al teléfono) y se
-   * podan por antigüedad; si ya no está, la respuesta a un pedido aprobado sale por la cola
-   * del aparato, como antes.
+   * Sin canal y sin `rek` no hay cómo contestar: se lanza y quien llama lo dice.
    */
-  const SEALED_CHANNEL_TTL_MS = 24 * 60 * 60 * 1000
-  const SEALED_CHANNELS_MAX = 5000
-  const sealedChannelAt = new Map()
-  function sealedChannel (token, rek) {
-    const id = `sealed:${token}:${sha256Hex(rek).slice(0, 16)}`
-    const now = Date.now()
-    if (!channels.has(id)) {
-      for (const [k, t] of sealedChannelAt) {
-        if (now - t < SEALED_CHANNEL_TTL_MS && sealedChannelAt.size < SEALED_CHANNELS_MAX) break
-        sealedChannelAt.delete(k); channels.delete(k)
-      }
-      // EN ORDEN: sellar es asíncrono, y dos respuestas seguidas podían adelantarse una a la
-      // otra. El orden importa (el aviso firmado de expulsión va ANTES del «no», porque el
-      // aparato deja de escuchar al recibir el «no»), así que salen en fila.
-      let tail = Promise.resolve()
-      channels.set(id, (obj) => {
-        tail = tail.then(() => client.sendSealedTo(token, obj, { peerEncPub: rek, pilar: true }))
-          .catch((e) => log(`[vault] could not send a sealed reply (${e.code || 'error'}): ${e.message}`))
-      })
-    }
-    sealedChannelAt.delete(id)
-    sealedChannelAt.set(id, now)
-    return id
+  async function replyLate ({ from, device, rek }, obj) {
+    if (from && channels.has(from)) return reply(from, obj)
+    if (!ActaPilar.isEncPub(rek)) throw Object.assign(new Error('the request left no key to seal the answer to'), { code: 'no-reply-key' })
+    await client.sendSealed([device], { ...obj, v: MI_VERSION }, { peerEncPub: rek, pilar: true })
   }
-  const unsealedTold = new Map()
-  /** MIGRACIÓN (caduca 2026-12-15): una petición en claro de un cliente viejo. */
-  function unsealedRequest (from, payload) {
+  /** Una petición que llegó sin sellar: no se atiende, y se le dice sin repetir nada de lo suyo. */
+  function refuseUnsealed (from, payload) {
     const type = String(payload.type)
-    if (!unsealedRequestsAllowed()) {
-      audit('rejected', { what: type, reason: 'unsealed' })
-      reply(from, { type: MSG.ERROR, error: `${type}: requests must be sealed to this vault — update the client`, code: 'request-unsealed' })
-      return false
-    }
-    const t = Date.now()
-    if (t - (unsealedTold.get(type) || 0) > 60 * 60 * 1000) {
-      unsealedTold.set(type, t)
-      log(`[vault] ${type} arrived UNSEALED from an old client: served until ${UNSEALED_REQUESTS_UNTIL_TEXT} (migration), then refused — update it`)
-    }
-    return true
+    audit('rejected', { what: type, reason: 'unsealed' })
+    reply(from, { type: MSG.ERROR, error: `${type}: requests must be sealed to this vault — update the client`, code: 'request-unsealed' })
   }
   const SEALED_TYPES = new Set(SEALED_REQUEST_TYPES)
+  /** Lo que se puede pedir sin ser todavía de la cuenta. */
+  const SEALED_ENTRY = new Set([MSG.HELLO, MSG.ENROLL, MSG.ACTA_SEALED, MSG.LOGIN_START, MSG.LOGIN_FINISH, MSG.LOGIN_CLOSE])
 
 
   /**
@@ -856,7 +893,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * Va envuelto y no repetido en los ocho mostradores porque una comprobación copiada
    * ocho veces son siete sitios donde olvidarla.
    */
-  const verifyChain = async (args) => {
+  const verifyChain = async ({ from = null, ...args }) => {
     const chk = await verifyChainRaw(args)
     if (chk.ok && args?.data?.v) recordVersion(chk.device, args.data.v)
     // DÓNDE CORRE, por el mismo motivo: se apunta de lo firmado. Un fallo al guardarlo no
@@ -875,7 +912,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // consola, cambiaste la contraseña). Y se le dice, firmado, para que ese navegador borre
     // la cuenta en vez de quedarse con un perfil que ya no puede hablar con nadie.
     if (chk.ok && logins.isClosed({ pub: chk.device })) {
-      tellClosedLogin(chk.device, args?.cert?.nonce || null)
+      tellClosedLogin(chk.device, args?.cert?.nonce || null, from)
       return { ok: false, reason: 'login-closed', device: chk.device }
     }
     return chk
@@ -889,7 +926,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * Una vez por minuto y llave: cada petición rechazada no puede ser una firma más.
    */
   const closedLoginTold = new Map()
-  function tellClosedLogin (pub, nonce = null) {
+  function tellClosedLogin (pub, nonce = null, from = null) {
     const t = Date.now()
     if (t - (closedLoginTold.get(pub) || 0) < 60_000) return
     closedLoginTold.set(pub, t)
@@ -897,7 +934,8 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       // El aviso nombra el papel que el aparato tiene en la mano: si no vino con la petición
       // (el gestor de contraseñas no lo manda), el vigente que esta bóveda le dio.
       const n = nonce || ((await identity.listDelegations()).issued || []).find((d) => d.sub === pub)?.nonce || null
-      await desk.emitRevoke(pub, n, 'login-closed')
+      const order = await desk.emitRevoke(pub, n, 'login-closed')
+      if (from && order) reply(from, order)
       audit('login.cut', { device: await deviceIdOf(pub) })
     })().catch((e) => log('[vault] could not tell a closed login to leave: ' + e.message))
   }
@@ -931,7 +969,12 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       return
     }
     try {
-      const send = channels.get(to) || ((o) => client.send(to, o))
+      const channel = channels.get(to)
+      // UN CANAL SELLADO QUE YA NO ESTÁ NO SE CAMBIA POR EL CLARO: `sealed:…` no es un token del
+      // proxio, y mandarle ahí la respuesta era enseñársela a quien lo opera sin que llegara a
+      // nadie. Lo que tiene que esperar a alguien se contesta con `replyLate`.
+      if (!channel && String(to).startsWith('sealed:')) return log(`[vault] a sealed reply (${obj?.type}) had nowhere to go: its channel is gone`)
+      const send = channel || ((o) => client.send(to, o))
       // ANUNCIAMOS EN CADA RESPUESTA: el otro lado decide con esto, y decide él porque es
       // el que puede tener la lista al día (§14). Va en el envoltorio y no dentro de un
       // cuerpo firmado a propósito — es un dato para enseñar y para explicar un fallo, no
@@ -1075,13 +1118,14 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     iss: master,
     proxy: client.url,
     send: (to, obj) => reply(to, obj),
-    sendByPubkey: (pub, obj) => client.sendByPubkey(pub, obj),
+    tellDevice: (pub, obj) => tell(pub, obj),
     audit,
     log,
     // Camino A: lo que esta bóveda le manda al aparato para entrar en SU acta. La llave de
     // cifrado es lo que le permite leer el contenido de la cuenta que va a custodiar; sin
     // ella entraría mandando una cuenta que no puede abrir.
     encPub: identity.me?.encryptionPubkey || null,
+    transportEncPub: () => client.myEncPub || null,
     vaultLabel: 'bóveda',
     // Lo único que lleva el QR corto: una CITA del proxio, que es un código de 6
     // caracteres de un solo uso y con minutos de vida. Antes iba la dirección de
@@ -1199,7 +1243,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   // --- handleSign / handleGet: idénticos (verifyChain de la cadena D←maestra) ---
   async function handleSign (from, p) {
     if (!isFresh(p.data)) { audit('rejected', { what: 'sign', reason: 'stale' }); return staleReply(from) }
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: SCOPE.SIGN, ...(await actaContext()), revoked: await revocationSet()
     })
@@ -1235,7 +1279,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
 
   async function handleGet (from, p) {
     if (!isFresh(p.data)) return staleReply(from)
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: SCOPE.READ, ...(await actaContext()), revoked: await revocationSet()
     })
@@ -1340,7 +1384,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     }
     const revoked = await revocationSet()
     // `vault:sign` — hablar por ti. No `vault:store`, que es guardar cosas.
-    const chk = await verifyChain({ data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.SIGN, ...(await actaContext()), revoked })
+    const chk = await verifyChain({ from, data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.SIGN, ...(await actaContext()), revoked })
     if (!chk.ok) return denyChain(from, chk, p, 'profile')
     if (!await actaAllows(from, chk, SCOPE.SIGN, 'profile')) return
 
@@ -1427,9 +1471,9 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       return reply(from, { type: MSG.ERROR, error: 'profile locked: unlock it on the vault machine (dotrino-vault unlock) to edit it' })
     }
     const revoked = await revocationSet()
-    let chk = await verifyChain({ data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.STORE, ...(await actaContext()), revoked })
+    let chk = await verifyChain({ from, data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.STORE, ...(await actaContext()), revoked })
     if (!chk.ok && STORE_READ_METHODS.has(d.method)) {
-      chk = await verifyChain({ data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.READ, ...(await actaContext()), revoked })
+      chk = await verifyChain({ from, data: d, signature: p.signature, cert: p.cert, expectedScope: SCOPE.READ, ...(await actaContext()), revoked })
     }
     if (!chk.ok) return denyChain(from, chk, p, 'store')
     // El scope que valió es el que hay que preguntarle al acta: un método de lectura pudo
@@ -1469,7 +1513,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * — y hasta ahora el daemon no lo reemitía nunca. Si el aparato estaba apagado cuando lo
    * quitaste, no se enteraba jamás: seguía enseñando el perfil como si nada.
    */
-  async function notifyIfRevoked (pubkey, nonce = null, certIss = null, reason = 'revoked') {
+  async function notifyIfRevoked (pubkey, nonce = null, certIss = null, reason = 'revoked', from = null) {
     if (typeof pubkey !== 'string') return
     try {
       const record = (await identity.profileActa?.().catch(() => null))?.acta || null
@@ -1489,7 +1533,10 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       if (!shouldNotifyRevoked({ reason, pubkey, master, certIss, members: record?.members || null, knownRevoked })) return
       // El aviso nombra el certificado que el aparato ACABA de presentar: es el que tiene
       // en la mano, y es contra ese contra el que comprueba antes de borrarse.
-      await desk.emitRevoke(pubkey, nonce || fallbackNonce)
+      const order = await desk.emitRevoke(pubkey, nonce || fallbackNonce)
+      // Y POR DONDE ESTÁ PREGUNTANDO, sellado a la llave de su petición: es lo que abre cualquier
+      // versión, y le llega en el momento. El encolado es para cuando no esté.
+      if (from && order) reply(from, order)
       audit('revoke.notified', { device: await deviceIdOf(pubkey).catch(() => null), reason })
     } catch (e) { log('[vault] could not re-emit the revocation:', e.message) }
   }
@@ -1524,7 +1571,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // behind»). Así me pongo al día sola en vez de negar papeles buenos hasta el próximo
     // arranque de otra. Una vez por minuto como mucho: cada aparato con papel nuevo lo dispara.
     if (chk.reason === 'stale-record') askSiblingsToCatchMeUp()
-    await notifyIfRevoked(p.data?.publickey, p.cert?.nonce || null, p.cert?.iss || null, chk.reason)
+    await notifyIfRevoked(p.data?.publickey, p.cert?.nonce || null, p.cert?.iss || null, chk.reason, from)
     if (what) audit('rejected', { what, reason: chk.reason })
     // `code` + `reason` como campos: quien llama decide por ellos, no por la frase.
     return reply(from, { type: MSG.ERROR, code: 'unauthorized', reason: chk.reason, error: 'unauthorized: ' + chk.reason })
@@ -1627,7 +1674,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
 
   async function handleDevices (from, p) {
     if (!isFresh(p.data)) return staleReply(from)
-    const chk = await verifyChain({ data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
+    const chk = await verifyChain({ from, data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
     if (!chk.ok) return denyChain(from, chk, p, null)
     // DOS RESPUESTAS, PORQUE SON DOS PREGUNTAS DISTINTAS.
     //
@@ -1723,7 +1770,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   // revocado NO puede renovarse (ahí sí toca re-emparejar con aprobación).
   async function handleRenew (from, p) {
     if (!isFresh(p.data)) { audit('rejected', { what: 'renew', reason: 'stale' }); return staleReply(from) }
-    const chk = await verifyChain({ data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
+    const chk = await verifyChain({ from, data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
     if (!chk.ok) return denyChain(from, chk, p, 'renew')
     // Reusar el label del cert original (si sigue registrado en delegations).
     const { issued } = await identity.listDelegations()
@@ -1785,7 +1832,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   async function handleEncKey (from, p) {
     const ns = p.data?.ns
     if (!isValidSecretsNs(ns)) return reply(from, { type: MSG.ERROR, error: 'enckey: invalid namespace' })
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: drawerChainScope(ns), ...(await actaContext()), revoked: await revocationSet()
     })
@@ -1875,7 +1922,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   async function handleDigest (from, p) {
     const ns = p.data?.ns
     if (!isValidSecretsNs(ns)) return reply(from, { type: MSG.ERROR, error: 'digest: invalid namespace' })
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: drawerChainScope(ns), ...(await actaContext()), revoked: await revocationSet()
     })
@@ -1908,7 +1955,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   const updateDecisions = new Map() // device|product|version → { ok: true, exp }: lo ya aprobado
   const cut = (v, n) => (typeof v === 'string' && v && v.length <= n ? v : null)
   async function handleUpdateAsk (from, p) {
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       ...(await actaContext()), revoked: await revocationSet()
     })
@@ -1925,14 +1972,16 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const deviceId = await deviceIdOf(chk.device).catch(() => null)
     const say = async (dest, extra) => {
       const body = { op: 'update-ask', product, version, ...extra, ts: Date.now() }
-      reply(dest, { type: MSG.SECRETS_RESULT, body, seal: await sealOrFail(body), acta: record })
+      await replyLate(dest, { type: MSG.SECRETS_RESULT, body, seal: await sealOrFail(body), acta: record })
     }
+    // POR DÓNDE SE LE CONTESTA: la decisión puede tardar un día, y su canal no tiene por qué durar tanto.
+    const asker = { from, device: chk.device, rek: p.data?.rek || null }
 
     const approvers = (record.members || []).filter((m) => Acta.memberCan(record, m.pub, 'approve')).length
     if (!approvers) {
       audit('update-ask', { device: deviceId, product, version, asked: false })
       log(`[vault] update-ask: ${deviceId || '????-????'} may update ${product} to ${version} on its own (nobody approves in this profile)`)
-      return say(from, { ok: true, asked: false })
+      return say(asker, { ok: true, asked: false })
     }
 
     const key = `${chk.device}|${product}|${version}`
@@ -1941,15 +1990,15 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     // YA SE DECIDIÓ y quien preguntó no estaba para oírlo: se le dice lo decidido en vez de
     // volver a timbrar por lo mismo.
     const decided = updateDecisions.get(key)
-    if (decided) return say(from, { ok: decided.ok, asked: true })
+    if (decided) return say(asker, { ok: decided.ok, asked: true })
     // YA HAY UN PEDIDO VIVO por esto mismo (el agente se reinició y vuelve a preguntar): no se
     // timbra otra vez; la respuesta irá a quien pregunta ahora.
     const alive = updateAsks.get(key)
     if (alive && waiters.has(alive.id)) {
-      alive.dest = from
-      return say(from, { pending: true, id: alive.id, exp: alive.exp, asked: true })
+      alive.dest = asker
+      return say(asker, { pending: true, id: alive.id, exp: alive.exp, asked: true })
     }
-    const ask = { id: null, exp: null, dest: from }
+    const ask = { id: null, exp: null, dest: asker }
     let pend
     try {
       pend = await awaitApproval({
@@ -1969,7 +2018,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     }
     ask.id = pend.id; ask.exp = pend.exp
     updateAsks.set(key, ask)
-    return say(from, { pending: true, id: pend.id, exp: pend.exp, asked: true })
+    return say(asker, { pending: true, id: pend.id, exp: pend.exp, asked: true })
   }
 
   /**
@@ -1985,7 +2034,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
   async function handleUpdateDone (from, p) {
     const op = p.data.op
     const ev = op === 'update-needs-root' ? 'update-needs-root' : 'updated'
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       ...(await actaContext()), revoked: await revocationSet()
     })
@@ -2015,7 +2064,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const ns = p.data?.ns
     const op = p.data?.op
     if (!isValidSecretsNs(ns)) return reply(from, { type: MSG.ERROR, error: `${op}: invalid namespace` })
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: drawerChainScope(ns), ...(await actaContext()), revoked: await revocationSet()
     })
@@ -2083,7 +2132,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const ns = p.data?.ns
     if (!isValidSecretsNs(ns)) return reply(from, { type: MSG.ERROR, error: 'secrets: invalid namespace' })
     if (typeof p.data?.ek !== 'string') return reply(from, { type: MSG.ERROR, error: 'secrets: missing ek (requester ephemeral key)' })
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       expectedScope: drawerChainScope(ns), ...(await actaContext()), revoked: await revocationSet()
     })
@@ -2150,7 +2199,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       // volver POR DONDE VINO. Si la pregunta entró por el socket de esta máquina, mandarla por el
       // proxio la deja en el vacío: quien preguntó está escuchando en el socket, no ahí.
       // Lo cazó el E2E de aprobación, que se quedó esperando cinco minutos.
-      const pend = approvals.request({ ns, device: chk.device, deviceId, label, ek: p.data.ek, ctx, from, re: errorRe.get(from) || null })
+      const pend = approvals.request({ ns, device: chk.device, deviceId, label, ek: p.data.ek, ctx, from, rek: p.data.rek || null, re: errorRe.get(from) || null })
       audit('secrets.pending', { device: deviceId, ns, id: pend.id })
       log(`[vault] ${ns}: ${deviceId || '????-????'} is waiting for approval (${pend.id})` +
         (ctx ? ` — ${commandLine(ctx, 80)}  [${ctx.cwd || '?'}]` : ' — it does not say what it is running'))
@@ -2239,7 +2288,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    */
   async function handleApproval (from, p) {
     const op = p.data?.op
-    const chk = await verifyChain({
+    const chk = await verifyChain({ from,
       data: p.data, signature: p.signature, cert: p.cert,
       ...(await actaContext()), revoked: await revocationSet()
     })
@@ -2330,9 +2379,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       try {
         const plain = { type: MSG.ERROR, error: `unauthorized: denied — the "${pend.ns}" request was denied from ${by}` }
         const err = pend.re ? await signError(plain, pend.re) : plain
-        const byLocal = pend.from && channels.get(pend.from)
-        if (byLocal) byLocal(err)
-        else client.sendByPubkey(pend.device, err)
+        await replyLate(pend, 'signed' in err ? err : { ...err, signed: null })
       } catch (e) { log(`[vault] ${pend.ns}: could not tell ${pend.deviceId} it was denied: ${e.message}`) }
       return answer({ op: 'deny.result', id, ok: true })
     }
@@ -2352,17 +2399,11 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     log(grant
       ? `[vault] ${pend.ns}: "${commandLine(pend.ctx, 80)}" approved for ${Math.round(GRANT_TTL_MS / 60000)} min from its last use (grant ${grant.id})`
       : `[vault] ${pend.ns}: no grant — this request did not say what it is running, so the next one will ring again`)
-    // Va por `sendByPubkey`: si el que pedía ya no está conectado, lo recoge al volver.
     // EL FALLO NO SE TRAGA. Tragarlo era lo peor de este mostrador: la bóveda apuntaba
     // «aprobado», el que pedía no recibía nada, y no quedaba una sola línea que mirar —
     // así que el dueño aprobaba una y otra vez creyendo que el teléfono no llegaba.
-    // Por el canal por el que preguntó. Si fue el proxio, `sendByPubkey`: así lo recoge al
-    // volver aunque ahora esté apagado. Si fue el socket local, por el socket.
-    try {
-      const byLocal = pend.from && channels.get(pend.from)
-      if (byLocal) byLocal({ type: MSG.SECRETS_RESULT, ...res })
-      else client.sendByPubkey(pend.device, { type: MSG.SECRETS_RESULT, ...res })
-    } catch (e) { log(`[vault] ${pend.ns}: approved, but the reply did not reach ${pend.deviceId}: ${e.message}`) }
+    // Por el canal por el que preguntó, y sellado siempre (`replyLate`).
+    try { await replyLate(pend, { type: MSG.SECRETS_RESULT, ...res }) } catch (e) { log(`[vault] ${pend.ns}: approved, but the reply did not reach ${pend.deviceId}: ${e.message}`) }
     return answer({ op: 'approve.result', id, ok: true })
   }
 
@@ -2461,6 +2502,14 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * El aviso no lleva nada que no esté ya en el pedido, y el timbre que sale de aquí sigue
    * sin contenido: quien lo recibe pregunta por la lista, no la lee del aviso.
    */
+  function bareRing (pub, why) {
+    // SIN LLAVE A LA QUE SELLAR, SUENA Y NADA MÁS: el pedido espera una mano, y callarlo sería
+    // dejarlo vencer. No lleva ni qué se pide ni quién: la lista se lee, sellada, en la app.
+    log(`[vault] ${why}; ringing without the reason`)
+    try { client.sendByPubkey(pub, { type: MSG.ADMIN_EVENT }, { app: 'vault' }) }
+    catch (e) { log(`[vault] could not ring ${pub.slice(0, 24)}…: ${e.message}`) }
+  }
+
   async function notifyApprovers (pend, record) {
     try {
       // `kind` dice QUÉ se pide (llevarse claves, guardar variables, actualizar…): es lo que la
@@ -2473,13 +2522,13 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       // EL FALLO NO SE TRAGA. Un aviso que no sale es un teléfono que no timbra, y eso
       // desde fuera se ve igual que «nadie ha aprobado todavía»: se espera para siempre
       // sin nada que mirar. Es el mismo cuidado que en `notifyMembers`.
-      for (const pub of who) {
+      await Promise.all(who.map(async (pub) => {
         // A la app que APRUEBA (`vault`): en un teléfono la llave es de todas sus apps, y sin
         // decirlo el pedido timbraba a messenger (websocket-proxy ≥ 1.4.0).
         const ring = await ringFor(pub, record, { ...body, ctx: pend.ctx || null })
-        try { client.sendByPubkey(pub, { type: MSG.ADMIN_EVENT, body, seal, ...(ring ? { ring } : {}) }, { app: 'vault' }) }
-        catch (e) { log(`[vault] could not ring ${pub.slice(0, 24)}… about ${pend.ns}: ${e.message}`) }
-      }
+        try { await tell(pub, { type: MSG.ADMIN_EVENT, body, seal }, { record, ring, app: 'vault' }) }
+        catch (e) { bareRing(pub, `could not seal the notice to ${pub.slice(0, 24)}… about ${pend.ns}: ${e.message}`) }
+      }))
       log(`[vault] ${pend.ns}: rang ${who.length} approver(s) for ${pend.id}`)
     } catch (e) { log('[vault] could not notify approvers:', e.message) }
   }
@@ -2509,13 +2558,13 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const body = { ev, id, ...rest, ts }
     const seal = await sealOrFail(body)
     // Lo que calla no timbra: no lleva asunto. Lo que suena, sí (ver `ringFor`).
-    const record = quiet ? null : await refreshActa()
+    const record = await refreshActa()
     let sent = 0
-    for (const pub of who) {
+    await Promise.all(who.map(async (pub) => {
       const ring = quiet ? null : await ringFor(pub, record, { ev, id, ts, kind: rest.kind || null, ns: rest.ns || null, deviceId: rest.deviceId || null, label: rest.label || null, product: rest.product || null, version: rest.version || null, from: rest.from || null })
-      try { client.sendByPubkey(pub, { type: MSG.ADMIN_EVENT, body, seal, ...(ring ? { ring } : {}) }, { app: 'vault', ...(quiet ? { quiet: true } : {}) }); sent++ }
+      try { await tell(pub, { type: MSG.ADMIN_EVENT, body, seal }, { record, ring, app: 'vault', ...(quiet ? { quiet: true } : {}) }); sent++ }
       catch (e) { log(`[vault] could not tell ${pub.slice(0, 24)}… about ${what}: ${e.message}`) }
-    }
+    }))
     return sent
   }
 
@@ -2634,7 +2683,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    */
   async function handleIncident (from, p) {
     if (!isFresh(p.data)) return staleReply(from)
-    const chk = await verifyChain({ data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
+    const chk = await verifyChain({ from, data: p.data, signature: p.signature, cert: p.cert, ...(await actaContext()), revoked: await revocationSet() })
     if (!chk.ok) return denyChain(from, chk, p, 'incident')
     const record = await refreshActa()
     if (!record || !Acta.memberCan(record, chk.device, 'sign')) {
@@ -2689,6 +2738,14 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
 
   async function onMessage (from, payload, meta = null) {
     if (!payload || typeof payload !== 'object') return
+    // EL SALUDO DE UN EMPAREJAMIENTO llega cerrado con la invitación (`openGreeting`): el `sn` ya no
+    // viaja. Si no es de una sesión de aquí, no se contesta: será de otra bóveda de la cuenta.
+    if (isInviteSealed(payload)) {
+      const hello = await desk.openGreeting(payload)
+      if (!hello) return
+      payload = hello
+      meta = { ...(meta || {}), sealed: true }
+    }
     const pass = await gate.admit(from, payload)
     // HAY TRABAJO solo si la puerta lo deja pasar: quien monta la bóveda lo usa para saber
     // cuándo apagarse (la Lambda, tras 60 s sin trabajo). Antes contaba cualquier mensaje, y
@@ -2699,7 +2756,9 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     if (!pass.ok) {
       // Al que entra con contraseña sí se le dice que espere: es la única puerta abierta a
       // desconocidos, y quien teclea su contraseña tiene que saber por qué no contesta.
-      if (pass.throttled) reply(from, { type: MSG.ERROR, error: 'too many tries: wait before trying again', code: 'too-many-tries', waitMs: pass.waitMs })
+      // Sellado, si lo pidió sellado: a la misma llave que se le contestaría lo demás.
+      const rek = meta?.sealed ? payload.data?.rek || payload.rek : null
+      if (pass.throttled) reply(ActaPilar.isEncPub(rek) ? sealedChannel(from, rek) : from, { type: MSG.ERROR, error: 'too many tries: wait before trying again', code: 'too-many-tries', waitMs: pass.waitMs })
       return
     }
     // ¿SELLADA? Lo que pide un aparato tiene que venir sellado (también por el socket de esta
@@ -2714,7 +2773,15 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
           return reply(from, { type: MSG.ERROR, error: `${payload.type}: a sealed request needs data.rek to seal the reply to`, code: 'no-reply-key' })
         }
         from = sealedChannel(from, rek)
-      } else if (!unsealedRequest(from, payload)) return
+      } else return refuseUnsealed(from, payload)
+    } else if (meta?.sealed && SEALED_ENTRY.has(payload.type) && !channels.has(from)) {
+      // EMPAREJARSE Y ENTRAR CON CONTRASEÑA, SELLADOS: lo mismo, con el `rek` dentro de lo firmado
+      // (el alta, salir) o al lado (el saludo y OPAQUE no van firmados: todavía no hay llave). Lo
+      // que llega sellado y no dice a dónde contestar no se atiende: contestar en claro enseñaría
+      // el acta. En claro se siguen atendiendo hasta el corte (plan «nada en claro», fase 3).
+      const rek = payload.data?.rek || payload.rek
+      if (!ActaPilar.isEncPub(rek)) return log(`[vault] a sealed ${payload.type} left no key to seal the answer to: ignored`)
+      from = sealedChannel(from, rek)
     }
     try {
       if (payload.type === MSG.HELLO) return desk.handleHello(from, payload)
@@ -2984,11 +3051,13 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     const body = { op: 'secrets.changed', ns, ts: Date.now() }
     const acta = (await identity.profileActa?.().catch(() => null))?.acta || null
     const seal = await sealOrFail(body)
-    for (const d of targets) {
-      try { client.sendByPubkey(d.sub, { type: MSG.SECRETS_CHANGED, body, seal, acta }) } catch (_) {}
-    }
-    audit('secrets.changed', { ns, notified: targets.length })
-    log(`[vault] config for "${ns}" changed: notified ${targets.length} agent(s)`)
+    let told = 0
+    await Promise.all(targets.map(async (d) => {
+      try { await tell(d.sub, { type: MSG.SECRETS_CHANGED, body, seal, acta }, { record: acta }); told++ }
+      catch (e) { log(`[vault] could not tell ${d.sub.slice(0, 24)}… that "${ns}" changed: ${e.message}`) }
+    }))
+    audit('secrets.changed', { ns, notified: told })
+    log(`[vault] config for "${ns}" changed: notified ${told} of ${targets.length} agent(s)`)
   }
 
   /**
@@ -3007,7 +3076,8 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
     if (!cn) return
     const body = { op: 'secrets.changed', ns: cn, ts: Date.now() }
     const seal = await sealOrFail(body)
-    try { client.sendByPubkey(pub, { type: MSG.SECRETS_CHANGED, body, seal, acta: record }) } catch (_) {}
+    try { await tell(pub, { type: MSG.SECRETS_CHANGED, body, seal, acta: record }, { record }) }
+    catch (e) { return log(`[vault] could not tell device ${pub.slice(0, 24)}… ("${cn}") that its config changed: ${e.message}`) }
     const device = await deviceIdOf(pub).catch(() => null)
     audit('secrets.changed', { ns: cn, device, notified: 1 })
     log(`[vault] config for device ${device} ("${cn}") changed: notified it`)
@@ -3078,9 +3148,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * 0.129.2), así que una vieja se rechaza sola.
    */
   /**
-   * QUE QUEPA EN UNA TRAMA DEL PROXIO. Va en claro por `sendByPubkey`, que no parte el mensaje,
-   * para que una hermana dormida (la Lambda) lo reciba de la cola sin tener que anunciar antes su
-   * llave de cifrado. El proxio corta la conexión entera con 1009 si una trama pasa de 1 MB, y eso
+   * QUE QUEPA EN UNA TRAMA DEL PROXIO, contando lo que pesa. El proxio corta la conexión entera con 1009 si una trama pasa de 1 MB, y eso
    * pasaba cada 5 min: el PC de Seyacat se quedaba 24 s fuera de la red y lo que le pedían sus
    * aparatos no recibía respuesta (2026-12-05). Se quita primero la cadena de selladoras y luego
    * las actas más viejas; lo que se quita se dice. Si ni el acta sola cabe, no se manda y se dice.
@@ -3120,7 +3188,8 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       const msg = fitAnnounce({ type: MSG.ADMIN_EVENT, body: { ev: 'record', reason, ts: Date.now() }, acta, actas, sealerChain })
       if (!msg) return
       for (const m of siblings) {
-        try { client.sendByPubkey(m.pub, msg, { quiet: true, app: 'vault' }) }
+        // Sellado a la llave de transporte que la hermana anunció firmada (como los cajones).
+        try { await tell(m.pub, msg, { record: acta, quiet: true, app: 'vault' }) }
         catch (e) { log(`[vault] could not send the record to a sibling vault: ${e.message}`) }
       }
       if (siblings.length) log(`[vault] sent record #${acta.seq} to ${siblings.length} sibling vault(s) on ${reason}`)
@@ -3273,14 +3342,17 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       // El acta es la lista de quién es del perfil: esa es la lista correcta. `issued` se
       // suma porque cubre a quien tiene cert y todavía no aparece ahí.
       const members = (await identity.profileMembers?.().catch(() => null))?.members || []
+      const mine = await commKey.ensure().catch(() => null)
       const yo = identity.me?.publickey || null
       // UNO POR LLAVE, no uno por delegación: renovar emite una delegación nueva para la
       // MISMA sub-clave, así que un aparato que lleve tiempo enrolado aparece varias veces
       // y recibía el mismo aviso repetido —una vez por renovación acumulada—. Mismo
       // cuidado que en `notifyNsChange`.
       const seen = new Set()
-      const notify = (pub) => {
-        if (!pub || pub === yo || seen.has(pub)) return
+      let told = 0
+      const noKey = []
+      const notify = async (pub) => {
+        if (!pub || pub === yo || pub === mine || seen.has(pub)) return
         seen.add(pub)
         // El fallo NO se traga. Que un aviso no salga es exactamente lo que deja a dos
         // bóvedas con actas distintas sin que nadie se entere, y encontrarlo sin una línea
@@ -3289,12 +3361,16 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
         // el perfil cambió puede esperar a que el aparato abra solo; timbrar por él hacía
         // sonar el teléfono con «alguien pide tus claves» sin ningún pedido detrás.
         // El timbre es para los pedidos (`notifyApprovers`), que sí esperan una mano.
-        try { client.sendByPubkey(pub, { type: MSG.ADMIN_EVENT, body, acta }, { quiet: true, app: 'vault' }) }
-        catch (e) { log(`[vault] could not notify ${pub.slice(0, 24)}… of "${ev}": ${e.message}`) }
+        try { await tell(pub, { type: MSG.ADMIN_EVENT, body, acta }, { record: acta, quiet: true, app: 'vault' }); told++ }
+        catch (e) {
+          if (e?.code === 'no-encpub') noKey.push(pub.slice(0, 24) + '…')
+          else log(`[vault] could not notify ${pub.slice(0, 24)}… of "${ev}": ${e.message}`)
+        }
       }
-      for (const m of members) notify(m.pub)
-      for (const d of issued || []) notify(d.sub)
-      log(`[vault] notified ${seen.size} member(s) of "${ev}" (record #${acta?.seq ?? '?'})`)
+      await Promise.all([...members.map((m) => notify(m.pub)), ...(issued || []).map((d) => notify(d.sub))])
+      log(`[vault] notified ${told} of ${seen.size} member(s) of "${ev}" (record #${acta?.seq ?? '?'})`)
+      // A quien no tiene llave de cifrado no se le puede sellar nada: se entera al preguntar.
+      if (noKey.length) log(`[vault] "${ev}": ${noKey.length} member(s) have no encryption key yet, so they were not told: ${noKey.join(', ')}`)
       // Y SE DEJA EN LA CACHÉ DEL PROXIO (websocket-proxy ≥ 1.10.0): así un aparato que va
       // atrás se pone al día sin despertar a la bóveda (una ventana de Terminal esperaba 4-17 s
       // por esto, 2026-11-04). El proxio solo guarda; quien la toma la adopta si encadena.
@@ -3375,8 +3451,10 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
       if (!seal) return log('[vault] cannot push to the replicas: the record names no sealing key of ours')
       let n = 0
       for (const r of replicas) {
-        try { client.sendByPubkey(r.pub, { type: MSG.REPLICA_PUSH, body, seal }); n++ }
-        catch (e) { log(`[vault] could not push to a replica: ${e.message}`) }
+        // SELLADO a la llave de transporte de la réplica: los sobres van cerrados, pero sus
+        // nombres —qué cajón, qué aparato, qué variables— los leía quien opera el proxio.
+        try { await client.sendSealed([r.pub], { type: MSG.REPLICA_PUSH, body, seal }, { pilar: true }); n++ }
+        catch (e) { log(`[vault] could not push to a replica (${e.code || 'error'}): ${e.message}`) }
       }
       log(`[vault] pushed record #${record.seq} and ${Object.keys(bundles).length} bundle(s) to ${n} replica(s) on ${reason}`)
     } catch (e) { log('[vault] could not push to the replicas: ' + e.message) }
@@ -4280,7 +4358,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
    * reparta después, pero no se la entrega directo; si lo hace sin pasar por el vault está
    * mal». Es lo que hace este camino, y conviene verlo en el orden de las líneas:
    *
-   *   1. la BÓVEDA le pide el sobre al hermano (`sendByPubkey` → `REWRAP`);
+   *   1. la BÓVEDA le pide el sobre al hermano (`tell` → `REWRAP`);
    *   2. el hermano le contesta A ELLA, nunca al recién llegado;
    *   3. la BÓVEDA lo guarda (`putWrap`) y a partir de ahí lo sirve ella.
    *
@@ -4311,7 +4389,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
         })
         setTimeout(() => { off(); resolve(null) }, timeoutMs).unref?.()
       })
-      try { client.sendByPubkey(helpers[0].pub, { type: MSG.REWRAP, body, seal }) } catch (e) {
+      try { await tell(helpers[0].pub, { type: MSG.REWRAP, body, seal }, { record }) } catch (e) {
         log(`[vault] ${owner}: could not ask for the key to be handed out (${e.message})`)
         continue
       }
@@ -5190,6 +5268,7 @@ export async function startVault ({ platform, proxyUrl, log = console.log, onEnr
           if (await ensureCommKeyInActa()) { await reidentify?.(); await notifyMembers('commkey') }
         } catch (_) {}
         if (await ensureOwnSealKey()) await notifyMembers('sealkey')
+        if (await ensureRouteInActa()) { await reidentify?.(); await notifyMembers('route') }
         await syncExNotices()
       }
       // Y ABSORBER LO PENDIENTE. La subacta ya lo estaba honrando con el perfil cerrado —de

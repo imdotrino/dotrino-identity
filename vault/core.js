@@ -998,7 +998,11 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
   /** @returns {DeviceKey | null} */
   const loadVaultDevice = () => {
     const d = loadVaultDeviceKey()
-    return d && pageMachine ? { ...d, machine: pageMachine } : d
+    if (!d) return d
+    // `encKey`: con la llave de cifrado del perfil se abren los avisos que la bóveda sella a este
+    // aparato (la expulsión). No sale de aquí: es la CryptoKey, no el JWK.
+    const mine = d.publickey === publickeyJwkStr && encKeypair?.privateKey ? { encKey: encKeypair.privateKey } : {}
+    return { ...d, ...mine, ...(pageMachine ? { machine: pageMachine } : {}) }
   }
   /** @returns {DeviceKey | null} */
   const loadVaultDeviceKey = () => {
@@ -2177,7 +2181,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         acta,
         master: /** @type {string} */ (Acta.sealersOf(acta)[0] || null),
         proxy: v?.proxy || 'wss://proxy.dotrino.com',
-        device: { publickey: publickeyJwkStr, privateKey: masterKey() },
+        device: { publickey: publickeyJwkStr, privateKey: masterKey(), encKey: encKeypair?.privateKey || null },
         onRevoked: wipeVaultLink
       })
       if (r?.error) console.warn('[identity] could not confirm membership with the vault:', r.error)

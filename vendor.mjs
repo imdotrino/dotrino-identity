@@ -38,7 +38,7 @@ export const VENDORED = [
     to: 'vault/vendor/vault',
     files: ['index.js', 'enroll.js', 'invite.js', 'protocol.js', 'passwordLogins.js', 'loginClient.js', 'b64.js',
       // LA BÓVEDA ENTERA: el mismo núcleo que el binario (`browser.js` → `core/`).
-      'browser.js', 'procContext.js', 'sealed.js', 'admin.js', 'revocation.js', 'core/',
+      'browser.js', 'procContext.js', 'sealed.js', 'sealedChannels.js', 'admin.js', 'revocation.js', 'core/',
       // ABRIR UN CAJÓN (el de `transport`): lo mismo que usa un servicio, sin Node.
       'drawer.js'],
     note: [
@@ -86,7 +86,9 @@ export const VENDORED = [
       'route.decision.js', 'signal.decision.js', 'local/manager.js',
       // EL CDN DEL TELÉFONO, EL SUPERPAR, LA ESPERA Y LA NEGOCIACIÓN (≥ 0.80): client.js, index.js
       // y webrtc.js los importan. cdn-file.js (el disco) no viaja: solo lo carga Node.
-      'cdn.js', 'superpeer.js', 'waiting.js', 'negotiate.decision.js'],
+      'cdn.js', 'superpeer.js', 'waiting.js', 'reminders.js', 'records.js', 'signalbox.js', 'negotiate.decision.js',
+      // EL SALUDO DEL EMPAREJAMIENTO, CIFRADO (≥ 0.84): lo usan el que se empareja y la bóveda.
+      'invite-seal.js'],
     note: [
       'sealing.js resuelve @dotrino/identity/content de forma PEREZOSA (= ../../content.js',
       'por el import map): solo se carga si de verdad se sella algo.',

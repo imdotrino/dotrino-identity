@@ -16,11 +16,9 @@
 import { makeDeviceKey, signWithDevice, verifyDeviceSig, makePairingCode, commitCode, keyLabel } from './capabilities.js'
 import { checkVaultReply, accountMismatch, sealersOf } from './acta.js'
 import { cleanMachine, browserMachine } from './machine.js'
-import { sendToVault, acceptReply } from './vaultSeal.js'
+import { sendToVault, acceptReply, greetVault } from './vaultSeal.js'
 
 const MSG = {
-  HELLO: 'vault.hello',
-  HELLO_OK: 'vault.hello.ok',
   ENROLL: 'vault.enroll',
   ENROLL_CHALLENGE: 'vault.enroll.challenge',
   ENROLLED: 'vault.enrolled',
@@ -52,7 +50,9 @@ export { MSG as VAULT_MSG }
 /**
  * Un aparato enrolado: su llave (en JWK, CryptoKey o un firmador externo) y su máquina.
  * @typedef {{ publickey: string, privateJwk?: JsonWebKey, privateKey?: import('./capabilities.js').SigningKey | null,
- *   sign?: (text: string) => Promise<string>, machine?: any, label?: string, deviceId?: string }} DeviceKey
+ *   sign?: (text: string) => Promise<string>, machine?: any, label?: string, deviceId?: string,
+ *   encKey?: CryptoKey | null }} DeviceKey  `encKey`: su privada de cifrado (la del acta), para abrir
+ *   los avisos que la bóveda le manda por su cuenta, como la expulsión.
  */
 /**
  * Lo que se usa del cliente del proxio (`@dotrino/proxy-client`), o del local que imita su forma.
@@ -112,39 +112,6 @@ async function identifyAsDevice (client, device, { cert = null, acta = null } = 
 
 
 /**
- * La respuesta al `hello` va firmada y con el `sn` DENTRO de lo firmado. Comprobarlo
- * ata la respuesta a ESTA sesión: no vale la de otro emparejamiento ni la de otra
- * bóveda. Ojo con lo que NO prueba: cualquiera puede firmar con una llave suya, así
- * que esto no dice que sea TU bóveda — eso lo dice el código de 6 dígitos, que solo
- * aprende la bóveda donde tú lo tecleas.
- * @param {any} p
- * @param {string} sn
- * @returns {Promise<any>}
- */
-async function verifyHello (p, sn) {
-  const b = p?.body
-  if (!b?.iss || b.sn !== sn) throw new Error('the vault answered a different pairing')
-  if (!(await verifyDeviceSig({ publickey: b.iss, data: b, signature: p.signature }))) {
-    throw new Error('the vault reply is not properly signed')
-  }
-  return b
-}
-
-
-/**
- * Canjea la CITA del QR: devuelve la dirección real de la conexión de la bóveda. El
- * código se quema al usarse, así que esto va una sola vez por emparejamiento.
- * @param {VaultClient} client
- * @param {string} code
- * @returns {Promise<string>}
- */
-async function redeemCode (client, code) {
-  const r = await /** @type {NonNullable<VaultClient['redeemPairingCode']>} */ (client.redeemPairingCode)(code)
-  if (!r?.ok || !r.instance) throw new Error(r?.error || 'that pairing code is no longer valid')
-  return r.instance
-}
-
-/**
  * ¿LO DICE MI BÓVEDA, DE ESTA SESIÓN? Lo que va a la cuenta lo reciben todas sus bóvedas y
  * cualquiera que lo vea pasar puede contestar. Un reto o un error solo cuentan firmados con la
  * maestra de la invitación (`iss`) y con el `sn` de esta sesión (2026-10-18: sin esto, un
@@ -159,25 +126,6 @@ async function fromMyVault (p, qr) {
   if (!p?.vsig || !b || typeof b !== 'object' || !qr?.iss) return false
   if (b.iss !== qr.iss || b.sn !== qr.sn || b.type !== p.type) return false
   try { return await verifyDeviceSig({ publickey: qr.iss, data: b, signature: p.vsig }) } catch (_) { return false }
-}
-
-/**
- * «¿Quién eres?» del QR corto: devuelve `{ iss, proxy, acct, m }` de la bóveda.
- * @param {VaultClient} client
- * @param {any} qr
- * @returns {Promise<{ iss: string, proxy: string, acct: string, m: any }>}
- */
-async function askVault (client, qr) {
-  const target = await redeemCode(client, qr.conn)
-  return new Promise((resolve, reject) => {
-    const off = client.on('message', (_from, p) => {
-      // Un error aquí no se puede verificar (aún no se sabe quién es la bóveda): no cuenta.
-      if (p?.type === MSG.HELLO_OK) { done(); verifyHello(p, qr.sn).then((b) => resolve({ iss: b.iss, proxy: b.proxy || qr.proxy, acct: b.acct || '', m: b.m || qr.m }), reject) }
-    })
-    const t = setTimeout(() => { done(); reject(new Error('the vault did not answer: that code may have expired')) }, 15000)
-    const done = () => { off(); clearTimeout(t) }
-    try { /** @type {NonNullable<VaultClient['send']>} */ (client.send)(target, { type: MSG.HELLO, sn: qr.sn }) } catch (e) { done(); reject(e) }
-  })
 }
 
 /**
@@ -205,12 +153,12 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
   const client = new WebSocketProxyClient({ url: qr.proxy || 'wss://proxy.dotrino.com', enableWebRTC: false, autoReconnect: false })
   await client.connect()
   try {
-    // QR CORTO: no trae la llave, solo la dirección de la bóveda en el proxy. Se le
-    // pregunta quién es, punto a punto, presentando el `sn`; solo contesta si esa sesión
-    // de emparejamiento sigue abierta. Lo que acredita la llave no es el QR: es la firma
-    // del certificado y el código de 6 dígitos, que solo aprende la bóveda donde lo tecleas.
-    if (!qr.iss) qr = { ...qr, ...(await askVault(client, qr)) }
-    // Con el QR corto la bóveda acaba de decir quién es (`askVault`): desde aquí hay `iss`.
+    // NADA EN CLARO (dueño, 2026-12-23): el saludo va cerrado con la invitación, y la bóveda dice,
+    // firmado, quién es y a qué llave se le sella el resto; lo que contesta vuelve sellado a `rek`.
+    // Lo que acredita a la bóveda no es la invitación: es la firma del certificado y el código de
+    // 6 dígitos, que solo aprende la bóveda donde lo tecleas.
+    const vault = await greetVault(client, qr)
+    qr = { ...qr, iss: vault.iss, proxy: vault.proxy, acct: vault.acct || qr.acct || '', m: vault.m }
     const iss = /** @type {string} */ (qr.iss)
     // Por defecto genera una sub-clave nueva; pero el iframe pasa SU PROPIA llave de
     // identidad (P) como `device` → el cert delega tu identidad y hay UNA sola (signData/
@@ -239,7 +187,7 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
     const adopting = intent === 'adopt'
     if (adopting && typeof onAdopt !== 'function') throw new Error('enrollDevice(adopt): missing onAdopt')
     const data = {
-      op: 'enroll', dpub: dev.publickey, token: qr.token || qr.sn, sn: qr.sn, commit, label, ts: Date.now(), intent,
+      op: 'enroll', dpub: dev.publickey, token: qr.token || qr.sn, sn: qr.sn, commit, label, ts: Date.now(), intent, rek: vault.rek,
       ...(adopting && profileId ? { profileId } : {}),
       ...(continuity ? { continuity } : {}), ...(encPub ? { encPub } : {}),
       ...(maquina ? { machine: maquina } : {})
@@ -249,8 +197,8 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
 
     const enrolled = new Promise((resolve, reject) => {
       let sellando = false
-      const off = client.on('message', async (_from, p) => {
-        if (!p || typeof p !== 'object') return
+      const off = client.on('message', async (_from, p, meta) => {
+        if (!p || typeof p !== 'object' || !acceptReply({ meta })) return
         if ((p.type === MSG.ENROLL_CHALLENGE || p.type === MSG.ERROR) && !await fromMyVault(p, qr)) return
         if (p.type === MSG.ENROLL_CHALLENGE) {
           if (account) {
@@ -283,7 +231,7 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
           if (p.code !== code || sellando) return
           sellando = true
           Promise.resolve(/** @type {NonNullable<typeof onAdopt>} */ (onAdopt)({ pub: p.pub, encPub: p.encPub || null, label: p.label || '' }))
-            .then((acta) => { client.sendByPubkey(iss, { type: MSG.ACTA_SEALED, acta, code }) })
+            .then((acta) => vault.send({ type: MSG.ACTA_SEALED, acta, code, rek: vault.rek }))
             .catch((e) => { cleanup(); reject(e) })
         }
         // La bóveda ya se vio como sellador y devuelve el acta definitiva (con los certs
@@ -294,7 +242,7 @@ export async function enrollDevice ({ qr, device, onChallenge, label = '', conti
       const t = setTimeout(() => { cleanup(); reject(new Error('timeout waiting for approval at the vault')) }, approveTimeoutMs)
       const cleanup = () => { off(); clearTimeout(t) }
     })
-    client.sendByPubkey(iss, { type: MSG.ENROLL, data, signature })
+    await vault.send({ type: MSG.ENROLL, data, signature })
     const res = await enrolled
 
     // Camino A: aquí no hay cert que validar — este aparato NO delega su identidad, sigue
@@ -429,10 +377,10 @@ function localClient (open) {
  * El cliente para hablar con `master`: el local si esa bóveda corre aquí, y si no el del proxio.
  * @param {string} proxy
  * @param {string | null | undefined} master
- * @param {{ myEncPrivateKey?: CryptoKey | null }} [opts]
+ * @param {{ myEncPrivateKey?: CryptoKey | null, encKey?: CryptoKey | null }} [opts]
  * @returns {Promise<VaultClient>}
  */
-async function clientFor (proxy, master, { myEncPrivateKey = null } = {}) {
+async function clientFor (proxy, master, { myEncPrivateKey = null, encKey = null } = {}) {
   const open = master ? localVaults.get(master) : null
   if (open) return localClient(open)
   const { WebSocketProxyClient } = await import('@dotrino/proxy-client')
@@ -442,7 +390,7 @@ async function clientFor (proxy, master, { myEncPrivateKey = null } = {}) {
   // ese aparato recibe; sin esto el proxio le entregaba (y le vaciaba de la cola) lo que iba a
   // la app del aparato, y se perdía (smoke:messenger-ladder, 2026-12-09). La bóveda le contesta
   // a su token, que le llega igual.
-  const client = new WebSocketProxyClient({ url: proxy, enableWebRTC: false, autoReconnect: false, inbox: false, ...(myEncPrivateKey ? { myEncPrivateKey } : {}) })
+  const client = new WebSocketProxyClient({ url: proxy, enableWebRTC: false, autoReconnect: false, inbox: false, ...(myEncPrivateKey ? { myEncPrivateKey } : {}), ...(encKey ? { openWith: [encKey] } : {}) })
   await client.connect()
   return client
 }
@@ -456,12 +404,6 @@ async function makeReplyKey () {
   return makeEncKeypair()
 }
 
-const warnOnce = (() => {
-  /** @type {Set<string>} */
-  const told = new Set()
-  return (/** @type {string} */ line) => { if (told.has(line)) return; told.add(line); try { console.warn(line) } catch (_) {} }
-})()
-
 /**
  * @param {PairingContext & { sendType: string, okType: string, data: Record<string, any>, quiet?: boolean }} args
  * @returns {Promise<any>}
@@ -473,7 +415,7 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
   if (!master || !proxy || !(device?.privateJwk || device?.privateKey || typeof device?.sign === 'function') || !cert) throw new Error('missing pairing data')
   // LA RESPUESTA VUELVE SELLADA a esta llave, que va dentro de lo firmado (`vaultSeal.js`).
   const rk = await makeReplyKey()
-  const client = await clientFor(proxy, dest, { myEncPrivateKey: rk.privateKey })
+  const client = await clientFor(proxy, dest, { myEncPrivateKey: rk.privateKey, encKey: device.encKey })
   try {
     try { await identifyAsDevice(client, device, { cert, acta }) } catch (_) { /* sin identify seguimos: solo perdemos la cola */ }
     const signed = { ...data, rek: rk.encPub, publickey: device.publickey, ts: Date.now(), ...(cleanMachine(device.machine) ? { machine: cleanMachine(device.machine) } : {}) }
@@ -503,7 +445,7 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
           return
         }
         if (p.type === okType) {
-          if (!acceptReply({ meta, local: !!client.local, type: okType, warn: warnOnce })) return
+          if (!acceptReply({ meta, local: !!client.local })) return
           cleanup(); resolve(p)
         } else if (p.type === 'vault.error') {
           // «Te echaron» llega en DOS mensajes: este error (que no va firmado, así que no
@@ -527,7 +469,7 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
     })
     // `quiet`: no despierta a una bóveda dormida (la Nube); si duerme, lo recibe al despertar.
     // SELLADA a cada bóveda de la cuenta: fuera del sobre solo queda a quién va.
-    const sent = await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet, warn: warnOnce })
+    const sent = await sendToVault(client, { dest, to, acta, payload: { type: sendType, data: signed, signature, cert }, quiet })
     expected = Math.max(1, sent?.sealed || 1)
     if (errors.length >= expected) fail(vaultError(errors[errors.length - 1]))
     return await pending
@@ -551,7 +493,7 @@ async function vaultRpc ({ master, to = null, proxy, device, cert, acta = null, 
 export async function checkMembership ({ master, proxy, device, acta = null, onRevoked, timeoutMs = 12000 } = /** @type {any} */ ({})) {
   if (!master || !proxy || !(device?.privateJwk || device?.privateKey || typeof device?.sign === 'function')) throw new Error('missing device data')
   const rk = await makeReplyKey()
-  const client = await clientFor(proxy, master, { myEncPrivateKey: rk.privateKey })
+  const client = await clientFor(proxy, master, { myEncPrivateKey: rk.privateKey, encKey: device.encKey })
   try {
     // Identificarse hace además que el proxy entregue lo ENCOLADO (un aviso de cuando
     // estaba apagado, si todavía está dentro de las 24 h).
@@ -570,12 +512,12 @@ export async function checkMembership ({ master, proxy, device, acta = null, onR
             .catch(() => {})
           return
         }
-        if (p.type === MSG.CHECKED) { if (acceptReply({ meta, local: !!client.local, type: MSG.CHECKED, warn: warnOnce })) done({ in: !!p.in }) }
+        if (p.type === MSG.CHECKED) { if (acceptReply({ meta, local: !!client.local })) done({ in: !!p.in }) }
         else if (p.type === MSG.ERROR) done({ error: p.error })
       })
       const t = setTimeout(() => done({ error: 'the vault did not reply' }), timeoutMs)
       const cleanup = () => { off(); clearTimeout(t) }
-      sendToVault(client, { dest: master, acta, payload: { type: MSG.CHECK, data, signature }, warn: warnOnce })
+      sendToVault(client, { dest: master, acta, payload: { type: MSG.CHECK, data, signature } })
         .catch((e) => done({ error: e.message, code: e.code }))
     })
     return res

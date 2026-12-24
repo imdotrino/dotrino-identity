@@ -1,6 +1,3 @@
-/** ¿Todavía se tolera el claro de la migración? */
-/** @param {number} [now] @returns {boolean} */
-export function plainAllowed(now?: number): boolean;
 /**
  * Las llaves de comunicación de las bóvedas de la cuenta, según el acta.
  * @param {import('./acta.js').MaybeActa} acta
@@ -32,39 +29,64 @@ export function latestActa(client: any, acta: import("./acta.js").MaybeActa): Pr
  *   más nueva que encadene con ella, `latestActa`) salen las bóvedas
  * @param {object} o.payload  `{ type, data, signature, cert }`
  * @param {boolean} [o.quiet]  no timbra a una bóveda dormida
- * @param {((line:string)=>void) | null} [o.warn]  dónde se dice que salió en claro (migración)
- * @param {number} [o.now]
  * @returns {Promise<{ sealed:number, why?:string }>}
  */
-export function sendToVault(client: any, { dest, to, acta, payload, quiet, warn, now }: {
+export function sendToVault(client: any, { dest, to, acta, payload, quiet }: {
     dest: string;
     to?: string | null;
     acta?: import("./acta.js").MaybeActa;
     payload: object;
     quiet?: boolean;
-    warn?: ((line: string) => void) | null;
-    now?: number;
 }): Promise<{
     sealed: number;
     why?: string;
 }>;
 /**
- * ¿Se acepta esta respuesta? Sellada, siempre. Por el socket local, siempre. En claro, solo
- * durante la migración, y se dice. Devuelve `false` para ignorarla.
- * @param {{ meta?: { sealed?: boolean } | null, local?: boolean, type?: string, warn?: ((line: string) => void) | null, now?: number }} args
+ * ¿Se acepta esta respuesta? Sellada, siempre. Por el socket de esta máquina, siempre. En claro,
+ * nunca: `false` es ignorarla.
+ * @param {{ meta?: { sealed?: boolean } | null, local?: boolean }} args
  * @returns {boolean}
  */
-export function acceptReply({ meta, local, type, warn, now }: {
+export function acceptReply({ meta, local }: {
     meta?: {
         sealed?: boolean;
     } | null;
     local?: boolean;
-    type?: string;
-    warn?: ((line: string) => void) | null;
-    now?: number;
 }): boolean;
+/**
+ * EMPEZAR A EMPAREJARSE SIN DECIR NADA EN CLARO. El aparato no conoce todavía a la bóveda: lo que
+ * comparten es la invitación. El saludo va cerrado con ella (`sealInvite`) y lleva dentro la llave
+ * de un solo uso (`rek`) a la que la bóveda sella todo lo que contesta; la bóveda dice, firmado, a
+ * qué llave se le sella el resto. El `sn` ya no viaja, y nadie más ve el nombre del aparato.
+ *
+ * NO HAY REPLIEGUE AL CLARO: una bóveda anterior no entiende el saludo y no contesta, y eso se dice
+ * (`vault-no-reply`). Bajar al claro cuando no contestan dejaría que el proxio forzara la bajada.
+ *
+ * @param {any} client  un cliente de `@dotrino/proxy-client` (≥ 0.84.0), ya conectado
+ * @param {{ sn: string, conn?: string, iss?: string, proxy?: string, acct?: string, m?: any }} qr
+ * @param {{ timeoutMs?: number }} [opts]
+ * @returns {Promise<{ iss: string, proxy: string | undefined, acct: string, m: any, rek: string,
+ *   send: (payload: object) => Promise<void>, close: () => void }>}
+ *   `rek`: va dentro de lo que se le manda (en lo firmado, si va firmado); `send`: sella a la bóveda
+ *   y se lo manda; `close`: suelta la llave de la respuesta.
+ */
+export function greetVault(client: any, qr: {
+    sn: string;
+    conn?: string;
+    iss?: string;
+    proxy?: string;
+    acct?: string;
+    m?: any;
+}, { timeoutMs }?: {
+    timeoutMs?: number;
+}): Promise<{
+    iss: string;
+    proxy: string | undefined;
+    acct: string;
+    m: any;
+    rek: string;
+    send: (payload: object) => Promise<void>;
+    close: () => void;
+}>;
 export { VAULT_CN };
-/** MIGRACIÓN: hasta cuándo se tolera hablar en claro con una bóveda vieja (2026-12-15 UTC). */
-export const PLAIN_UNTIL: number;
-export const PLAIN_UNTIL_TEXT: "2026-12-15";
 import { VAULT_CN } from './acta.js';

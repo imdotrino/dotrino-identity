@@ -22,24 +22,17 @@
  *     firmado: solo quien abrió la petición la conoce, así que una respuesta sellada a ella
  *     solo pudo armarla la bóveda. La privada no sale del cliente de esta llamada.
  *
- * MIGRACIÓN — CADUCA EL 2026-12-15 (`PLAIN_UNTIL`). Hasta esa fecha, si no hay a quién
- * sellarle (acta sin la llave de comunicación de la bóveda, o una bóveda que todavía no
- * anuncia su llave de cifrado), la petición sale en claro **y se dice**; y una respuesta
- * sin sellar de una bóveda vieja se acepta **y se dice**. Desde esa fecha, ninguna de las
- * dos cosas: se para con `vault-unsealable` / `vault-reply-unsealed`. Lo cubre
- * `test/vault-seal.test.mjs`. Quitar este bloque en cuanto pase la fecha.
+ * SIN SOBRE NO SALE NADA (dueño, 2026-12-23: «nada tiene que pasar en claro», nunca). Si no hay
+ * a quién sellarle (el acta no nombra la llave de comunicación de ninguna bóveda, o ninguna la
+ * anuncia) se para con `vault-unsealable`; y una respuesta sin sellar no se acepta. Hasta el
+ * 2026-12-15 hubo un plazo en que las dos cosas se toleraban: ya no existe, ni con el reloj
+ * atrasado. Lo cubre `test/vault-seal.test.mjs`.
  */
 
+import * as content from './content.js'
 import { VAULT_CN, canAdopt } from './acta.js'
+import { verifyDeviceSig } from './capabilities.js'
 export { VAULT_CN }
-
-/** MIGRACIÓN: hasta cuándo se tolera hablar en claro con una bóveda vieja (2026-12-15 UTC). */
-export const PLAIN_UNTIL = Date.UTC(2026, 11, 15)
-export const PLAIN_UNTIL_TEXT = '2026-12-15'
-
-/** ¿Todavía se tolera el claro de la migración? */
-/** @param {number} [now] @returns {boolean} */
-export function plainAllowed (now = Date.now()) { return now < PLAIN_UNTIL }
 
 /** @param {string} message @param {string} code */
 const withCode = (message, code) => Object.assign(new Error(message), { code })
@@ -93,11 +86,9 @@ export async function latestActa (client, acta) {
  *   más nueva que encadene con ella, `latestActa`) salen las bóvedas
  * @param {object} o.payload  `{ type, data, signature, cert }`
  * @param {boolean} [o.quiet]  no timbra a una bóveda dormida
- * @param {((line:string)=>void) | null} [o.warn]  dónde se dice que salió en claro (migración)
- * @param {number} [o.now]
  * @returns {Promise<{ sealed:number, why?:string }>}
  */
-export async function sendToVault (client, { dest, to = null, acta = null, payload, quiet = false, warn = null, now = Date.now() }) {
+export async function sendToVault (client, { dest, to = null, acta = null, payload, quiet = false }) {
   // A LA APP DE LA BÓVEDA (`app: 'vault'`): por pubkey, lo que no dice app el proxio se lo daba a
   // todas las apps de esa llave y las timbraba a todas (el messenger timbraba por pedidos a la
   // bóveda y luego los tiraba, 2026-12-11).
@@ -123,25 +114,84 @@ export async function sendToVault (client, { dest, to = null, acta = null, paylo
     return { sealed: sealed.length }
   }
   const why = keys.length ? (/** @type {{ code?: string } | null} */ (lastError)?.code || 'no-encpub') : 'no-vault-key'
-  if (!plainAllowed(now)) {
-    throw withCode(`cannot seal the request to the vault (${why}): update the vault, or let this device see the current record`, 'vault-unsealable')
-  }
-  // MIGRACIÓN (caduca 2026-12-15): ver la cabecera.
-  try { warn?.(`[vault] request ${/** @type {{ type?: string } | null | undefined} */ (payload)?.type || ''} sent UNSEALED (${why}): tolerated only until ${PLAIN_UNTIL_TEXT} — update the vault`) } catch (_) {}
-  client.sendByPubkey(dest, payload, opts)
-  return { sealed: 0, why }
+  throw withCode(`cannot seal the request to the vault (${why}): update the vault, or let this device see the current record`, 'vault-unsealable')
 }
 
 /**
- * ¿Se acepta esta respuesta? Sellada, siempre. Por el socket local, siempre. En claro, solo
- * durante la migración, y se dice. Devuelve `false` para ignorarla.
- * @param {{ meta?: { sealed?: boolean } | null, local?: boolean, type?: string, warn?: ((line: string) => void) | null, now?: number }} args
+ * ¿Se acepta esta respuesta? Sellada, siempre. Por el socket de esta máquina, siempre. En claro,
+ * nunca: `false` es ignorarla.
+ * @param {{ meta?: { sealed?: boolean } | null, local?: boolean }} args
  * @returns {boolean}
  */
-export function acceptReply ({ meta, local = false, type = '', warn = null, now = Date.now() }) {
-  if (local || meta?.sealed) return true
-  if (!plainAllowed(now)) return false
-  // MIGRACIÓN (caduca 2026-12-15): una bóveda vieja todavía no sella lo que contesta.
-  try { warn?.(`[vault] reply ${type} arrived UNSEALED from an old vault: tolerated only until ${PLAIN_UNTIL_TEXT} — update the vault`) } catch (_) {}
-  return true
+export function acceptReply ({ meta, local = false }) {
+  return local || !!meta?.sealed
+}
+
+/**
+ * EMPEZAR A EMPAREJARSE SIN DECIR NADA EN CLARO. El aparato no conoce todavía a la bóveda: lo que
+ * comparten es la invitación. El saludo va cerrado con ella (`sealInvite`) y lleva dentro la llave
+ * de un solo uso (`rek`) a la que la bóveda sella todo lo que contesta; la bóveda dice, firmado, a
+ * qué llave se le sella el resto. El `sn` ya no viaja, y nadie más ve el nombre del aparato.
+ *
+ * NO HAY REPLIEGUE AL CLARO: una bóveda anterior no entiende el saludo y no contesta, y eso se dice
+ * (`vault-no-reply`). Bajar al claro cuando no contestan dejaría que el proxio forzara la bajada.
+ *
+ * @param {any} client  un cliente de `@dotrino/proxy-client` (≥ 0.84.0), ya conectado
+ * @param {{ sn: string, conn?: string, iss?: string, proxy?: string, acct?: string, m?: any }} qr
+ * @param {{ timeoutMs?: number }} [opts]
+ * @returns {Promise<{ iss: string, proxy: string | undefined, acct: string, m: any, rek: string,
+ *   send: (payload: object) => Promise<void>, close: () => void }>}
+ *   `rek`: va dentro de lo que se le manda (en lo firmado, si va firmado); `send`: sella a la bóveda
+ *   y se lo manda; `close`: suelta la llave de la respuesta.
+ */
+export async function greetVault (client, qr, { timeoutMs = 15000 } = {}) {
+  if (!qr?.sn || !(qr.conn || qr.iss)) throw withCode('that invitation is not complete', 'bad-invite')
+  const { makeEncKeypair, sealInvite, isEncPub, setSealingPrimitives } = await import('@dotrino/proxy-client')
+  // El sobre lo cierra y lo abre `content.js`, que es de aquí: se le da en vez de dejar que lo busque
+  // por nombre, que no lo encuentra cuando este paquete corre desde su propio repo (y entonces lo que
+  // contesta la bóveda no se abre y parece que no contestó).
+  setSealingPrimitives(content)
+  const rk = await makeEncKeypair()
+  const greeting = await sealInvite(qr.sn, 'guest', { type: 'vault.hello', sn: qr.sn, rek: rk.encPub })
+  /** @type {string | null} */
+  let target = null
+  // Con `iss` ya se sabe a qué llave escribir: la cita se quema al canjearla, y quien preguntó antes
+  // el nombre de la cuenta ya la gastó.
+  if (!qr.iss) {
+    const r = await client.redeemPairingCode(qr.conn)
+    if (!r?.ok || !r.instance) throw withCode(r?.error || 'that pairing code is no longer valid', 'bad-invite')
+    target = r.instance
+  }
+  const close = client.openWith(rk.privateKey)
+  try {
+    const body = await new Promise((resolve, reject) => {
+      const off = client.on('message', (/** @type {string} */ _f, /** @type {any} */ p, /** @type {any} */ meta) => {
+        if (!acceptReply({ meta, local: !!client.local })) return
+        // Un «no» de mi bóveda (la invitación ya no vale): solo puede sellarme quien abrió el saludo.
+        if (p?.type === 'vault.error') { done(); reject(withCode(p.error || 'the vault refused the invitation', p.code || 'bad-invite')) }
+        if (p?.type !== 'vault.hello.ok') return
+        const b = p.body
+        verifyDeviceSig({ publickey: b?.iss, data: b, signature: p.signature }).catch(() => false).then((ok) => {
+          if (!ok || b.sn !== qr.sn || (qr.iss && b.iss !== qr.iss)) return   // no es la de esta invitación
+          done()
+          if (isEncPub(b.encPub)) resolve(b)
+          else reject(withCode('the vault does not say which key to seal to: update the vault', 'vault-unsealable'))
+        })
+      })
+      const t = setTimeout(() => { done(); reject(withCode('the vault did not answer: the invitation may have expired, or the vault needs an update', 'vault-no-reply')) }, timeoutMs)
+      const done = () => { off(); clearTimeout(t) }
+      try { target ? client.send(target, greeting) : client.sendByPubkey(qr.iss, greeting, { app: 'vault' }) } catch (e) { done(); reject(e) }
+    })
+    return {
+      iss: body.iss,
+      proxy: body.proxy || qr.proxy,
+      acct: body.acct || '',
+      m: body.m || qr.m,
+      rek: rk.encPub,
+      // POR SU LLAVE y no por la conexión del saludo: el dueño puede tardar minutos en teclear el
+      // código, y si la bóveda reconecta entretanto su dirección ya es otra.
+      send: (payload) => client.sendSealed([body.iss], payload, { peerEncPub: body.encPub, pilar: true, app: 'vault' }),
+      close
+    }
+  } catch (e) { close(); throw e }
 }

@@ -95,13 +95,14 @@ const comoElIframe = (core) => ({
 function fakeProxy () {
   const conexiones = new Map()
   const canales = new Map()
+  const duenos = new Map()   // token → de quién dice ser (`whoIs`)
   let n = 0
   return {
     connect (nombre) {
       const token = `${nombre}-${++n}`
       const oyentes = []
       conexiones.set(token, oyentes)
-      return {
+      const cliente = {
         token,
         url: 'wss://test.invalid',
         on (ev, fn) {
@@ -109,19 +110,25 @@ function fakeProxy () {
           oyentes.push(fn)
           return () => { const i = oyentes.indexOf(fn); if (i >= 0) oyentes.splice(i, 1) }
         },
-        send (to, obj) {
+        send (to, obj, meta = {}) {
           for (const dest of (Array.isArray(to) ? to : [to])) {
-            for (const fn of conexiones.get(dest) || []) queueMicrotask(() => fn(token, obj, {}))
+            for (const fn of conexiones.get(dest) || []) queueMicrotask(() => fn(token, obj, meta))
           }
         },
+        // Lo sellado del pilar, sin la criptografía: llega marcado.
+        async sendSealedTo (to, obj) { cliente.send(to, obj, { sealed: true }) },
+        async whoIs (t) { return duenos.get(t) || null },
+        async encPubOf (pub) { return 'enc:' + pub },
+        openWith () { return () => {} },
         sendByPubkey () {},
         async identify () { return { ok: true } },
-        async identifyAs () { return { ok: true } },
+        async identifyAs ({ publickey }) { cliente.myPublickey = publickey; duenos.set(token, publickey); return { ok: true } },
         async publish (c) { if (!canales.has(c)) canales.set(c, new Set()); canales.get(c).add(token); return { ok: true } },
         async list (c) { return [...(canales.get(c) || [])] },
         async requestPairingCode () { return { code: 'ABC123' } },
         close () { conexiones.delete(token) }
       }
+      return cliente
     }
   }
 }

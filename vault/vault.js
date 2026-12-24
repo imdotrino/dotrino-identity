@@ -310,33 +310,36 @@ import { useBackend as usePeerBackend } from './peerStore.js'
     else releaseSelfLock()
   })
 
-  // Sonda de presencia (ping/pong por el proxy del daemon). Mandamos AMBOS tipos
-  // (ra.ping para agentes @dotrino/remote-agent —ia—; terminal.ping para terminal
-  // pre-migración) y consideramos online si responde cualquiera. Reusa el cliente
-  // del proxy del daemon activo en ESTE iframe; si no hay daemon, devuelve vacío.
+  // Sonda de presencia: a cada agente de `@dotrino/remote-agent` se le pregunta si está, SELLADO a
+  // su llave, y contesta sellado a una de un solo uso (`rek`). Reusa el cliente del proxio del
+  // daemon activo en ESTE iframe; si no hay daemon, devuelve vacío. El mismo mensaje que
+  // `probeAgents` de `@dotrino/remote-agent/discover`.
   /** @param {string[]} pubkeys @param {{ timeoutMs?: number }} [opts] @returns {Promise<Set<string>>} */
-  function probeOnline (pubkeys, { timeoutMs = 4000 } = {}) {
+  async function probeOnline (pubkeys, { timeoutMs = 4000 } = {}) {
+    /** @type {Set<string>} */
+    const online = new Set()
+    const client = daemon?.client
+    if (!client?.sendSealed || !pubkeys.length) return online
+    const { makeEncKeypair } = await import('@dotrino/proxy-client')
+    const reply = await makeEncKeypair()
+    const forget = client.openWith(reply.privateKey)
+    /** @type {Map<string, string>} */
+    const byNonce = new Map()
     return new Promise((resolve) => {
-      /** @type {Set<string>} */
-      const online = new Set()
-      const client = daemon?.client
-      if (!client?.sendByPubkey || !pubkeys.length) return resolve(online)
-      let rest = pubkeys.length
-      /** @type {Map<string, string>} */
-      const byNonce = new Map()
+      const finish = () => { clearTimeout(timer); off(); forget(); resolve(online) }
       const off = client.on('message', (/** @type {string} */ _f, /** @type {any} */ p) => {
-        if (!p || typeof p !== 'object') return
-        if (p.type === 'ra.pong' || p.type === 'terminal.pong') {
-          const pk = byNonce.get(p.n)
-          if (pk) { online.add(pk); byNonce.delete(p.n); settle() }
-        }
+        const pk = p?.type === 'ra.pong' && byNonce.get(p.n)
+        if (!pk) return
+        online.add(pk); byNonce.delete(p.n)
+        if (!byNonce.size) finish()
       })
-      function settle () { if (--rest <= 0) { off(); resolve(online) } }
+      const timer = setTimeout(finish, timeoutMs)
       for (const pk of pubkeys) {
-        const n = pk.slice(0, 6) + Math.random().toString(36).slice(2, 8)
+        const n = crypto.randomUUID()
         byNonce.set(n, pk)
-        try { client.sendByPubkey(pk, { type: 'ra.ping', n }); client.sendByPubkey(pk, { type: 'terminal.ping', n }) } catch {}
-        setTimeout(settle, timeoutMs)
+        client.encPubOf(pk)
+          .then((/** @type {string} */ peerEncPub) => client.sendSealed([pk], { type: 'ra.ping', n, rek: reply.encPub }, { peerEncPub, pilar: true, ephemeral: true }))
+          .catch(() => {})   // sin llave anunciada no se le puede preguntar: cuenta como apagado
       }
     })
   }

@@ -96,6 +96,32 @@ export function genesisActa({ pub, encPub, sealPub, label, chainUrl, now }: {
  */
 export function checkShape(acta: any): string | null;
 /**
+ * LA CREDENCIAL DE RUTA: lo que se le enseña al proxio en vez del acta (dueño, 2026-12-23: «Nada
+ * tiene que pasar claro el próximo. Nunca.»).
+ *
+ * Para enrutar, el proxio solo necesita saber que esta llave es de esta cuenta. Hasta ahora se le
+ * daba el acta entera, con los nombres de los aparatos, sus máquinas, sus cajones y sus permisos,
+ * y no se podía recortar porque la firma la cubre completa. Es el mismo problema que resolvió el
+ * eslabón de selladores (arriba) y la misma salida: un papel corto con su propia firma, metido
+ * DENTRO del acta. Así llega a todos los aparatos con ella, sin mensajes nuevos.
+ *
+ * Lleva la cuenta, el número de acta, quién sella y el RESUMEN de cada llave (no la llave: quien no
+ * la conoce no aprende ninguna). `link` es el eslabón de selladores, y va solo cuando no sella la
+ * llave del perfil: es lo que prueba al proxio que la que sella puede hacerlo.
+ *
+ * Un lector de antes la ignora: la firma del acta la cubre como a cualquier campo.
+ * @param {{ acta: Acta, privateKey?: SigningKey | null, privateJwk?: JsonWebKey }} args
+ * @returns {Promise<RouteCredential>}
+ */
+export function makeRoute({ acta, privateKey, privateJwk }: {
+    acta: Acta;
+    privateKey?: SigningKey | null;
+    privateJwk?: JsonWebKey;
+}): Promise<RouteCredential>;
+/** Con qué nombra a una llave la credencial de ruta: su sha256 en base64url. */
+/** @param {string} pub @returns {Promise<string>} */
+export function routeKey(pub: string): Promise<string>;
+/**
  * Sella (firma) un acta. `privateKey` puede ser una CryptoKey no extractable.
  * @param {{ acta: Acta, privateKey?: SigningKey | null, privateJwk?: JsonWebKey }} args
  * @returns {Promise<Acta>}
@@ -594,6 +620,7 @@ export { cleanMachine };
  * @property {{ seq: number, hash: string } | null} [sealerAnchor]
  * @property {boolean} [sealerChanged]
  * @property {SealerLink | null} [sealerLink]
+ * @property {RouteCredential} [route]
  * @property {ActaMember[]} members
  * @property {Array<{ nonce: string, until: number }>} revoked
  * @property {RenounceRecord[]} renounced
@@ -609,6 +636,11 @@ export { cleanMachine };
  * La tarjeta de perfil: las llaves de cifrado de los aparatos, firmada por quien selló.
  * @typedef {{ v: number, profileId: string, seq: number, sealedBy: string,
  *   keys: Array<{ pub: string, encPub: string }>, iat?: number, sig?: string }} ProfileCard
+ */
+/**
+ * La credencial de ruta: lo único de la cuenta que ve el proxio (`makeRoute`).
+ * @typedef {{ v: number, op: string, profileId: string, seq: number, sealedBy: string,
+ *   members: string[], link?: SealerLink, sig: string }} RouteCredential
  */
 /** Lo que llega de fuera y todavía no se ha comprobado: puede faltar. @typedef {Acta | null | undefined} MaybeActa */
 /** @typedef {import('./capabilities.js').SigningKey} SigningKey */
@@ -873,6 +905,7 @@ export type Acta = {
     } | null;
     sealerChanged?: boolean;
     sealerLink?: SealerLink | null;
+    route?: RouteCredential;
     members: ActaMember[];
     revoked: Array<{
         nonce: string;
@@ -906,6 +939,19 @@ export type ProfileCard = {
     }>;
     iat?: number;
     sig?: string;
+};
+/**
+ * La credencial de ruta: lo único de la cuenta que ve el proxio (`makeRoute`).
+ */
+export type RouteCredential = {
+    v: number;
+    op: string;
+    profileId: string;
+    seq: number;
+    sealedBy: string;
+    members: string[];
+    link?: SealerLink;
+    sig: string;
 };
 /**
  * Lo que llega de fuera y todavía no se ha comprobado: puede faltar.

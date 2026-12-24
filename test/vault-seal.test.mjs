@@ -3,12 +3,11 @@
  *
  * Con un cliente de mentira que apunta lo que sale: se comprueba que el payload ENTERO va
  * dentro de un sobre (lo que vería el proxio no lleva el tipo, el `machine` ni el cajón), un
- * sobre por bóveda del acta, enrutado a la cuenta; y la migración: en claro hasta el
- * 2026-12-15 y diciéndolo, y desde esa fecha nunca.
+ * sobre por bóveda del acta, enrutado a la cuenta; y que sin a quién sellar no sale nada.
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { sendToVault, acceptReply, vaultKeysOf, latestActa, PLAIN_UNTIL } from '../vault/vaultSeal.js'
+import { sendToVault, acceptReply, vaultKeysOf, latestActa } from '../vault/vaultSeal.js'
 import { wrapForMember, openWrap } from '../vault/content.js'
 
 async function encKeypair () {
@@ -59,14 +58,22 @@ test('con `to`, solo a esa bóveda', async () => {
   assert.equal(c.wire[0].to[0], 'A')
 })
 
-test('MIGRACIÓN: sin a quién sellar, en claro y se dice — hasta el 2026-12-15', async () => {
-  const lines = []
-  const c = fakeClient({})
-  const r = await sendToVault(c, { dest: 'M', acta: acta([]), payload, warn: (l) => lines.push(l), now: PLAIN_UNTIL - 1 })
-  assert.equal(r.sealed, 0)
-  assert.equal(r.why, 'no-vault-key')
-  assert.match(lines[0], /UNSEALED .* 2026-12-15/)
-  await assert.rejects(() => sendToVault(fakeClient({}), { dest: 'M', acta: acta([]), payload, now: PLAIN_UNTIL }), { code: 'vault-unsealable' })
+/** Con el reloj donde diga: hasta el 2026-12-15 el claro se toleraba según la fecha. */
+async function atClock (ms, fn) {
+  const now = Date.now
+  Date.now = () => ms
+  try { return await fn() } finally { Date.now = now }
+}
+const NOVEMBER = Date.UTC(2026, 10, 10)
+
+test('sin a quién sellar no sale nada, tampoco con el reloj atrasado a noviembre', async () => {
+  await atClock(NOVEMBER, async () => {
+    const c = fakeClient({})
+    // Ni un acta sin bóveda, ni una bóveda que no anuncia su llave.
+    await assert.rejects(() => sendToVault(c, { dest: 'M', acta: acta([]), payload }), { code: 'vault-unsealable' })
+    await assert.rejects(() => sendToVault(c, { dest: 'M', acta: acta([{ pub: 'A', cn: 'vault' }]), payload }), { code: 'vault-unsealable' })
+    assert.deepEqual(c.wire, [], 'por el cable no salió nada')
+  })
 })
 
 test('el socket local no sella: no toca la red', async () => {
@@ -75,13 +82,13 @@ test('el socket local no sella: no toca la red', async () => {
   assert.deepEqual(sent, [payload])
 })
 
-test('la respuesta: sellada sí; en claro solo durante la migración', () => {
-  assert.equal(acceptReply({ meta: { sealed: true }, now: PLAIN_UNTIL }), true)
-  assert.equal(acceptReply({ meta: { local: true }, local: true, now: PLAIN_UNTIL }), true)
-  const lines = []
-  assert.equal(acceptReply({ meta: { sealed: false }, type: 'x', warn: (l) => lines.push(l), now: PLAIN_UNTIL - 1 }), true)
-  assert.equal(lines.length, 1)
-  assert.equal(acceptReply({ meta: { sealed: false }, now: PLAIN_UNTIL }), false)
+test('la respuesta: sellada sí; en claro nunca, tampoco con el reloj atrasado a noviembre', async () => {
+  await atClock(NOVEMBER, () => {
+    assert.equal(acceptReply({ meta: { sealed: true } }), true)
+    assert.equal(acceptReply({ meta: { local: true }, local: true }), true)
+    assert.equal(acceptReply({ meta: { sealed: false } }), false)
+    assert.equal(acceptReply({ meta: null }), false)
+  })
 })
 
 test('vaultKeysOf: solo las llaves de comunicación de bóveda', () => {

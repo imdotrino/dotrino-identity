@@ -83,6 +83,7 @@ export { cleanMachine }
  * @property {{ seq: number, hash: string } | null} [sealerAnchor]
  * @property {boolean} [sealerChanged]
  * @property {SealerLink | null} [sealerLink]
+ * @property {RouteCredential} [route]
  * @property {ActaMember[]} members
  * @property {Array<{ nonce: string, until: number }>} revoked
  * @property {RenounceRecord[]} renounced
@@ -98,6 +99,11 @@ export { cleanMachine }
  * La tarjeta de perfil: las llaves de cifrado de los aparatos, firmada por quien selló.
  * @typedef {{ v: number, profileId: string, seq: number, sealedBy: string,
  *   keys: Array<{ pub: string, encPub: string }>, iat?: number, sig?: string }} ProfileCard
+ */
+/**
+ * La credencial de ruta: lo único de la cuenta que ve el proxio (`makeRoute`).
+ * @typedef {{ v: number, op: string, profileId: string, seq: number, sealedBy: string,
+ *   members: string[], link?: SealerLink, sig: string }} RouteCredential
  */
 /** Lo que llega de fuera y todavía no se ha comprobado: puede faltar. @typedef {Acta | null | undefined} MaybeActa */
 /** @typedef {import('./capabilities.js').SigningKey} SigningKey */
@@ -706,6 +712,45 @@ export function checkShape (acta) {
 }
 
 /**
+ * LA CREDENCIAL DE RUTA: lo que se le enseña al proxio en vez del acta (dueño, 2026-12-23: «Nada
+ * tiene que pasar claro el próximo. Nunca.»).
+ *
+ * Para enrutar, el proxio solo necesita saber que esta llave es de esta cuenta. Hasta ahora se le
+ * daba el acta entera, con los nombres de los aparatos, sus máquinas, sus cajones y sus permisos,
+ * y no se podía recortar porque la firma la cubre completa. Es el mismo problema que resolvió el
+ * eslabón de selladores (arriba) y la misma salida: un papel corto con su propia firma, metido
+ * DENTRO del acta. Así llega a todos los aparatos con ella, sin mensajes nuevos.
+ *
+ * Lleva la cuenta, el número de acta, quién sella y el RESUMEN de cada llave (no la llave: quien no
+ * la conoce no aprende ninguna). `link` es el eslabón de selladores, y va solo cuando no sella la
+ * llave del perfil: es lo que prueba al proxio que la que sella puede hacerlo.
+ *
+ * Un lector de antes la ignora: la firma del acta la cubre como a cualquier campo.
+ * @param {{ acta: Acta, privateKey?: SigningKey | null, privateJwk?: JsonWebKey }} args
+ * @returns {Promise<RouteCredential>}
+ */
+export async function makeRoute ({ acta, privateKey, privateJwk }) {
+  const body = {
+    v: 1,
+    op: 'route',
+    profileId: acta.profileId,
+    seq: acta.seq,
+    sealedBy: acta.sealedBy,
+    members: (await Promise.all(acta.members.map((m) => routeKey(m.pub)))).sort(),
+    ...(acta.sealedBy !== acta.profileId && acta.sealerLink ? { link: acta.sealerLink } : {})
+  }
+  const { signature } = await signWithDevice({ privateKey, privateJwk, publickey: acta.sealedBy, data: body })
+  return { ...body, sig: signature }
+}
+
+/** Con qué nombra a una llave la credencial de ruta: su sha256 en base64url. */
+/** @param {string} pub @returns {Promise<string>} */
+export async function routeKey (pub) {
+  const h = new Uint8Array(await crypto.subtle.digest('SHA-256', enc(pub)))
+  return btoa(String.fromCharCode(...h)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+/**
  * Sella (firma) un acta. `privateKey` puede ser una CryptoKey no extractable.
  * @param {{ acta: Acta, privateKey?: SigningKey | null, privateJwk?: JsonWebKey }} args
  * @returns {Promise<Acta>}
@@ -725,8 +770,10 @@ export async function sealActa ({ acta, privateKey, privateJwk }) {
     })
     conEslabon = { ...acta, sealerLink: { ...acta.sealerLink, sig: firmaEslabon } }
   }
-  const { signature } = await signWithDevice({ privateKey, privateJwk, publickey: conEslabon.sealedBy, data: actaBody(conEslabon) })
-  const sealed = { ...conEslabon, sig: signature }
+  // LA CREDENCIAL DE RUTA, por lo mismo que el eslabón: firmada aparte y metida dentro.
+  const conRuta = { ...conEslabon, route: await makeRoute({ acta: conEslabon, privateKey, privateJwk }) }
+  const { signature } = await signWithDevice({ privateKey, privateJwk, publickey: conRuta.sealedBy, data: actaBody(conRuta) })
+  const sealed = { ...conRuta, sig: signature }
   // La TARJETA se firma en el mismo gesto y viaja con el acta: así cualquier miembro puede
   // entregársela a un contacto sin ser el master y sin contarle nada de más.
   sealed.card = await makeProfileCard({ acta: sealed, privateKey, privateJwk })

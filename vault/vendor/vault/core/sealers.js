@@ -67,16 +67,8 @@ export const WHOIS = 'sealers.whois'
 export function startSealersPublisher ({ identity, client, log = console.log, registryId = DOTRINO_REGISTRY_ID, canal = CANAL }) {
   if (!registryId) return () => {}
 
-  /** Una respuesta a `sealers.whois`, o null si no contesta a tiempo. */
-  function askWhoItIs (token, timeoutMs = 8000) {
-    return new Promise((resolve) => {
-      const fin = (v) => { try { off() } catch (_) {} ; clearTimeout(t); resolve(v) }
-      const off = client.on('message', (_f, p) => { if (p?.op === WHOIS + '.result') fin(p) })
-      const t = setTimeout(() => fin(null), timeoutMs)
-      t.unref?.()
-      try { client.send(token, { op: WHOIS }) } catch (_) { fin(null) }
-    })
-  }
+  /** Una respuesta a `sealers.whois`, o null si no contesta a tiempo. Pregunta y respuesta van selladas. */
+  const askWhoItIs = (token) => client.askSealed(token, { op: WHOIS }, { isReply: (p) => p?.op === WHOIS + '.result' }).catch(() => null)
 
   /**
    * ¿A QUIÉN LE MANDO ESTO? Al que esté anunciado en el canal y demuestre ser de la
@@ -150,7 +142,7 @@ export function startSealersPublisher ({ identity, client, log = console.log, re
     try {
       const a = await witness()
       if (!a) { log('[sealers] no witness announced in ' + canal + ': the chain stays for the next time'); return }
-      await client.sendByPubkey(a, { op: OP, chain })
+      await client.sendSealed([a], { op: OP, chain }, { peerEncPub: await client.encPubOf(a), pilar: true })
       latest = head
       log(`[sealers] chain up to #${head} deposited (${reason})`)
     } catch (e) {

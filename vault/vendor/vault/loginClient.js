@@ -17,6 +17,10 @@
  * la misma puerta. Aquí no se abre ninguna conexión: el transporte se INYECTA, como en
  * `@dotrino/identity/session-flow`.
  *
+ * NADA VIAJA EN CLARO (dueño, 2026-12-23): ni el usuario, ni de dónde se entra, ni el acta que
+ * vuelve (`sealedTo`). Quien entra no tiene identidad, así que estrena una de un solo uso para
+ * preguntarle a la bóveda quién es; lo que contesta va firmado, y a su llave se le sella.
+ *
  * QUÉ SE COMPRUEBA, Y EN QUÉ ORDEN (importa):
  *
  *   1. **OPAQUE autentica a las DOS partes.** Una bóveda falsa no tiene tu registro, así
@@ -28,6 +32,8 @@
  *      empieza por el código de la dirección. Esto es lo que ata la respuesta a TU cuenta
  *      y no a otra bóveda que también sepa contestar.
  *   3. **El papel y el acta se sostienen entre sí** (`checkVaultReply`).
+ *      Y la bóveda a la que se le selló todo está en esa acta: si el proxio dio otra llave por
+ *      la suya, se ve aquí.
  *   4. **La llave que acaba de salir del paquete es la del papel**: se firma un reto y se
  *      verifica contra `cert.sub`. Sin esto, una bóveda podría devolver el paquete de otro.
  *
@@ -35,8 +41,10 @@
  * en una cuenta es peor que no entrar.
  */
 import { client as opaquePorDefecto } from '@dotrino/opaque'
-import { pubkeyId, verifyDeviceSig, signWithDevice } from '@dotrino/identity/capabilities'
+import { pubkeyId, verifyDeviceSig, signWithDevice, makeDeviceKey } from '@dotrino/identity/capabilities'
 import { checkVaultReply } from '@dotrino/identity/acta'
+import { acceptReply } from '@dotrino/identity/vault-seal'
+import { makeEncKeypair } from '@dotrino/proxy-client'
 import { MSG } from './protocol.js'
 import { accountCode, parseLoginAddress, vaultChannel, openDeviceKeys } from './passwordLogins.js'
 
@@ -63,9 +71,10 @@ function waitFor (transport, from, match, timeoutMs) {
   return new Promise((resolve, reject) => {
     let ready = false
     const fin = (fn, arg) => { if (!ready) { ready = true; clearTimeout(clock); remove(); fn(arg) } }
-    const clock = setTimeout(() => fin(reject, err('no-answer', 'the vault did not answer in time')), timeoutMs)
-    const listener = (who, payload) => {
+    const clock = setTimeout(() => fin(reject, err('no-answer', 'the vault did not answer in time: it may be off, or need an update')), timeoutMs)
+    const listener = (who, payload, meta) => {
       if (from && who !== from) return
+      if (!acceptReply({ meta, local: !!transport.local })) return
       const p = typeof payload === 'string' ? parseJson(payload) : payload
       if (p && match(p)) fin(resolve, p)
     }
@@ -75,6 +84,28 @@ function waitFor (transport, from, match, timeoutMs) {
       transport.off?.('message', listener)
     }
   })
+}
+
+/**
+ * EL CANAL SELLADO CON ESA BÓVEDA. El canal de la cuenta solo da tokens: se le pregunta al token de
+ * quién es (el saludo del pilar, firmado) y se sella a la llave de cifrado que esa identidad
+ * anunció. Lo que conteste vuelve sellado a `rek`, una llave que solo vive lo que dura esto.
+ *
+ * Para preguntar hay que identificarse, y quien entra no tiene con qué: se estrena una llave que no
+ * se guarda ni se vuelve a usar. Si el transporte ya va identificado, no se toca.
+ * @returns {Promise<{ pub: string, rek: string, send: (obj: object) => Promise<any>, close: () => void }>}
+ */
+async function sealedTo (transport, token, timeoutMs) {
+  if (!transport.myPublickey) {
+    const once = await makeDeviceKey()
+    await transport.identifyAs({ publickey: once.publickey, sign: (data) => signWithDevice({ privateJwk: once.privateJwk, data }) })
+  }
+  const pub = await transport.whoIs(token, timeoutMs)
+  if (!pub) throw err('no-answer', 'the vault did not say who it is in time')
+  const peerEncPub = await transport.encPubOf(pub)
+  const rk = await makeEncKeypair()
+  const close = transport.openWith(rk.privateKey)
+  return { pub, rek: rk.encPub, close, send: (obj) => transport.sendSealedTo(token, obj, { peerEncPub, pilar: true }) }
 }
 
 const parseJson = (s) => { try { return JSON.parse(s) } catch (_) { return null } }
@@ -88,8 +119,8 @@ const parseJson = (s) => { try { return JSON.parse(s) } catch (_) { return null 
  *
  * @param {object} [opts]
  * @param {import('@dotrino/proxy-client').WebSocketProxyClient} [opts.transport]  cliente de
- *   `@dotrino/proxy-client` ya conectado. NO hace falta identificarse: quien entra todavía no
- *   tiene con qué.
+ *   `@dotrino/proxy-client` (≥ 0.85.0) ya conectado. NO hace falta identificarse: quien entra
+ *   todavía no tiene con qué (`sealedTo` estrena una llave de un solo uso).
  * @param {string} [opts.address]  `nombre@AB12-CD34-EF56`, tal como lo teclea una persona.
  * @param {string} [opts.password]
  * @param {string} [opts.label]    de dónde se entra («el cyber de la esquina»): es lo que
@@ -140,10 +171,15 @@ export async function loginWithPassword ({ transport, address, password, label =
   throw last || err('no-vault', 'none of the vaults on that address could let you in')
 }
 
-async function oneAttempt ({ transport, token, user, code, dir, password, label, timeoutMs, opaque }) {
+async function oneAttempt (args) {
+  const vault = await sealedTo(args.transport, args.token, args.timeoutMs)
+  try { return await attempt({ ...args, vault }) } finally { vault.close() }
+}
+
+async function attempt ({ transport, token, vault, user, code, dir, password, label, timeoutMs, opaque }) {
   const start = await opaque.loginStart({ password })
-  transport.send(token, { type: MSG.LOGIN_START, user, request: start.request })
-  const r1 = await waitFor(transport, token, (p) => p.type === MSG.LOGIN_RESPONSE || p.type === MSG.ERROR, timeoutMs)
+  const answer = waitFor(transport, token, (p) => p.type === MSG.LOGIN_RESPONSE || p.type === MSG.ERROR, timeoutMs)
+  const r1 = await sendAndWait(vault, { type: MSG.LOGIN_START, user, request: start.request, rek: vault.rek }, answer)
   if (r1.type === MSG.ERROR) throw back(r1)
 
   let fin
@@ -157,8 +193,8 @@ async function oneAttempt ({ transport, token, user, code, dir, password, label,
     throw err('login-failed', 'wrong address or password')
   }
 
-  transport.send(token, { type: MSG.LOGIN_FINISH, lid: r1.lid, finalization: fin.finalization, label })
-  const ok = await waitFor(transport, token, (p) => p.type === MSG.LOGIN_OK || p.type === MSG.ERROR, timeoutMs)
+  const entered = waitFor(transport, token, (p) => p.type === MSG.LOGIN_OK || p.type === MSG.ERROR, timeoutMs)
+  const ok = await sendAndWait(vault, { type: MSG.LOGIN_FINISH, lid: r1.lid, finalization: fin.finalization, label, rek: vault.rek }, entered)
   if (ok.type === MSG.ERROR) throw back(ok)
 
   const acta = ok.acta
@@ -169,6 +205,9 @@ async function oneAttempt ({ transport, token, user, code, dir, password, label,
   //    persona tecleó: el canal no prueba nada y el acta viene de quien contesta.
   if (accountCode((await pubkeyId(acta.profileId)).slice(0, 16)) !== code) {
     throw err('wrong-account', 'that vault serves a different account than the address says')
+  }
+  if (!(acta.members || []).some((m) => m?.pub === vault.pub)) {
+    throw err('wrong-account', 'whoever answered is not a vault of that account')
   }
   // 3. El papel lo firmó esa bóveda, esa bóveda puede sellar esta acta, y el papel vale
   //    según ella. Una sola llamada, la misma que usa el enrolamiento.
@@ -206,6 +245,13 @@ async function oneAttempt ({ transport, token, user, code, dir, password, label,
   }
 }
 
+/** Manda y espera. Se escucha ANTES de mandar, y si no salió se dice eso y no «no contestó». */
+async function sendAndWait (vault, obj, answer) {
+  answer.catch(() => {})
+  await vault.send(obj)
+  return answer
+}
+
 /** Un error de la bóveda con su `code` intacto: `too-many-tries` se arregla esperando. */
 function back (p) {
   const code = p.code || 'login-error'
@@ -241,7 +287,6 @@ function back (p) {
 export async function closeLogin ({ transport, token, user, sid, publickey, privateJwk, privateKey, sign, timeoutMs = REPLY_TIMEOUT_MS } = {}) {
   if (!transport || typeof transport.send !== 'function') throw err('no-transport', 'closeLogin: transport required')
   if (!token || !user || !sid || !publickey) throw err('bad-input', 'closeLogin: token, user, sid and publickey are required')
-  const data = { op: 'login.close', publickey, user, sid, ts: Date.now() }
   // CON LA LLAVE O CON QUIEN LA TIENE. `sign(data)` es lo normal en el ecosistema —el
   // transporte se identifica con `identity.signData` y no con una llave suelta— y aquí hace
   // falta de verdad: en una extensión la llave vive en el service worker y quien tiene el
@@ -253,18 +298,26 @@ export async function closeLogin ({ transport, token, user, sid, publickey, priv
   if (typeof sign !== 'function' && !privateJwk && !privateKey) {
     throw err('no-signature', 'closeLogin: give it the device key (privateJwk/privateKey) or a sign(data)')
   }
-  const signed = typeof sign === 'function'
-    ? await sign(data)
-    : await signWithDevice({ privateJwk, privateKey, publickey, data })
-  const signature = typeof signed === 'string' ? signed : signed?.signature
-  if (typeof signature !== 'string') throw err('no-signature', 'closeLogin: sign(data) returned no signature')
-  transport.send(token, { type: MSG.LOGIN_CLOSE, data, signature })
-  try {
-    const r = await waitFor(transport, token, (p) => p.type === MSG.LOGIN_CLOSED || p.type === MSG.ERROR, timeoutMs)
-    if (r.type === MSG.ERROR) return { ok: false, reason: r.code || 'login-error' }
-    return { ok: !!r.ok }
-  } catch (e) {
-    return { ok: false, reason: e?.code || 'no-answer' }
+  /** @type {Awaited<ReturnType<typeof sealedTo>>} */
+  let vault
+  try { vault = await sealedTo(transport, token, timeoutMs) } catch (e) { return { ok: false, reason: e?.code || 'no-answer' } }
+  try { return await sayGoodbye() } finally { vault.close() }
+
+  async function sayGoodbye () {
+    const data = { op: 'login.close', publickey, user, sid, ts: Date.now(), rek: vault.rek }
+    const signed = typeof sign === 'function'
+      ? await sign(data)
+      : await signWithDevice({ privateJwk, privateKey, publickey, data })
+    const signature = typeof signed === 'string' ? signed : signed?.signature
+    if (typeof signature !== 'string') throw err('no-signature', 'closeLogin: sign(data) returned no signature')
+    try {
+      const answer = waitFor(transport, token, (p) => p.type === MSG.LOGIN_CLOSED || p.type === MSG.ERROR, timeoutMs)
+      const r = await sendAndWait(vault, { type: MSG.LOGIN_CLOSE, data, signature }, answer)
+      if (r.type === MSG.ERROR) return { ok: false, reason: r.code || 'login-error' }
+      return { ok: !!r.ok }
+    } catch (e) {
+      return { ok: false, reason: e?.code || 'no-answer' }
+    }
   }
 }
 

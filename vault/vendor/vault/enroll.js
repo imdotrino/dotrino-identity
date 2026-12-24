@@ -8,7 +8,7 @@
  *   · la copia vendorizada del iframe de identidad (`dotrino-identity/vault/vendor/vault/`)
  *
  * Módulo PURO: sin `node:*`, sin red, sin disco. Recibe la identidad (que firma), un
- * transporte (`send`/`sendByPubkey`) y callbacks de log/auditoría. Así el binario Node
+ * transporte (`send`/`tellDevice`) y callbacks de log/auditoría. Así el binario Node
  * lo embebe al compilar (SEA), el navegador lo importa y el iframe lo vendoriza sin
  * bundler.
  *
@@ -32,6 +32,7 @@
 import { verifyDeviceSig, pubkeyId, commitCode } from '@dotrino/identity/capabilities'
 import { verifyContinuity, canSeal, DEVICE_CAPS, VAULT_CN } from '@dotrino/identity/acta'
 import { cleanMachine } from '@dotrino/identity/machine'
+import { openInvite } from '@dotrino/proxy-client'
 import { encodeInvite } from './invite.js'
 
 /** Un token de emparejamiento vale 5 min. */
@@ -112,7 +113,7 @@ export async function deviceIdOf (pub) {
  * @param {string} opts.iss             pubkey de la maestra de ESTA bóveda (va en el QR).
  * @param {string} opts.proxy           URL del proxy (va en el QR).
  * @param {(to:string, obj:object)=>void} opts.send            responder por el token de la conexión.
- * @param {(pub:string, obj:object)=>void} opts.sendByPubkey   dirigir por pubkey (cola offline 24 h).
+ * @param {(pub:string, obj:object)=>Promise<void>|void} opts.tellDevice   aviso SELLADO a un aparato por su llave (cola offline 24 h).
  * @param {(op:string, info?:object)=>void} [opts.audit]
  * @param {(...a:any[])=>void} [opts.log]
  * @param {(c:{deviceId:string, scope:any, label:string, machine?:any, mode?:string})=>void} [opts.onChallenge]  un dispositivo espera aprobación.
@@ -125,6 +126,8 @@ export async function deviceIdOf (pub) {
  * @param {string[]} [opts.defaultScope]
  * @param {number} [opts.defaultTtlMs]
  * @param {string|null} [opts.encPub]  la llave de CIFRADO de esta bóveda, para el camino A.
+ * @param {string|null|(() => string|null)} [opts.transportEncPub]  la llave de cifrado del TRANSPORTE de
+ *   esta bóveda: se la dice al aparato en el saludo, y a ella sella el aparato el alta.
  * @param {string} [opts.vaultLabel]
  * @param {string|null|(() => string|null|Promise<string|null>)} [opts.connToken]  el token de conexión
  *   de esta bóveda en el proxio (lo que lleva el QR corto); una función si cambia al reconectar.
@@ -133,13 +136,14 @@ export async function deviceIdOf (pub) {
  * @param {(info:{devices:{deviceId:string, machine:any}[], mode:string})=>void} [opts.onContested]
  */
 export function createEnrollDesk ({
-  identity, iss, proxy, send, sendByPubkey,
+  identity, iss, proxy, send, tellDevice,
   audit = () => {}, log = () => {},
   onChallenge = () => {}, onPendingChange = () => {}, onAdopted = () => {}, onDeviceRemoved = () => {},
   defaultScope = ['vault:sign'], defaultTtlMs = DEVICE_TTL_MS,
   // Camino A: lo que ESTA bóveda le manda al aparato para que la meta en su acta. `encPub`
   // es su llave de CIFRADO — sin ella entra mandando pero sin poder leer el contenido.
   encPub = null, vaultLabel = '',
+  transportEncPub = null,
   // Token de CONEXIÓN de esta bóveda en el proxy (4 chars): su dirección. Es lo
   // único que necesita el QR corto para que el aparato le hable punto a punto.
   connToken = null,
@@ -273,6 +277,9 @@ export function createEnrollDesk ({
     while (gone.size > 200) gone.delete(gone.values().next().value)
   }
 
+  /** La sesión de ese `sn`. Con la invitación corta es también su token; con la larga no. */
+  const bySn = (sn) => { const s = String(sn || ''); return s ? [...pending.values()].find((p) => p.sn === s) : undefined }
+
   function listPending () {
     return [...pending.values()]
       .filter((p) => p.state === 'PENDING_CONFIRM')
@@ -287,13 +294,27 @@ export function createEnrollDesk ({
   }
 
   /**
+   * EL SALUDO CIFRADO CON LA INVITACIÓN (`sealInvite` de proxy-client): se prueba con las sesiones
+   * vivas y con las últimas que se cerraron (a esas se les contesta que ya no valen). `null` si no
+   * es de ninguna: lo abrió otra bóveda de la cuenta, o no es de nadie, y no se contesta.
+   */
+  async function openGreeting (envelope) {
+    const secrets = [...new Set([...[...pending.values()].map((p) => p.sn), ...[...gone].slice(-8)])]
+    for (const sn of secrets) {
+      const p = sn && await openInvite(sn, 'guest', envelope)
+      if (p?.type === MSG_HELLO && p.sn === sn) return p
+    }
+    return null
+  }
+
+  /**
    * «¿Quién eres?» — la respuesta al QR corto. Solo se contesta a quien presente el
    * `sn` de una sesión VIVA: el token de conexión son 4 caracteres y se puede acertar
    * a ciegas, el `sn` no. Fuera de un emparejamiento no hay ninguna sesión y por lo
    * tanto no hay respuesta: la puerta solo está abierta mientras dura el `pair`.
    */
   async function handleHello (from, p) {
-    const pend = pending.get(String(p?.sn || ''))
+    const pend = bySn(p?.sn)
     // UNA INVITACIÓN QUE NO ES MÍA NO SE CONTESTA. Una cuenta tiene varias bóvedas a la vez
     // (la del VPS, la pestaña, el teléfono que hace de bóveda), y lo que va a la cuenta les
     // llega a todas. Si la que no abrió el emparejamiento contesta «no hay sesión», ese
@@ -311,7 +332,10 @@ export function createEnrollDesk ({
     // la respuesta a ESTA sesión: no se puede reutilizar la de otro emparejamiento ni la
     // de otra bóveda. Lo que NO hace es demostrar que sea TU bóveda —cualquiera puede
     // firmar con una llave suya—; eso solo lo demuestra el código de 6 dígitos.
-    const body = { op: 'hello', sn: pend.sn, iss, proxy, acct: pend.account || '', m: pend.mode || 'join', ts: Date.now() }
+    // `encPub`: a qué llave le sella el aparato todo lo que sigue (su nombre, su máquina). Va
+    // dentro de lo firmado, así que quien opera el proxio no puede poner la suya.
+    const sealTo = typeof transportEncPub === 'function' ? transportEncPub() : transportEncPub
+    const body = { op: 'hello', sn: pend.sn, iss, proxy, acct: pend.account || '', m: pend.mode || 'join', ...(sealTo ? { encPub: sealTo } : {}), ts: Date.now() }
     const { signature } = await identity.signData(body)
     reply(from, { type: MSG_HELLO_OK, body, signature })
     return { ok: true }
@@ -615,7 +639,8 @@ export function createEnrollDesk ({
   /**
    * Emite un REVOKED FIRMADO por la maestra para que el dispositivo se autoborre. El
    * borrado remoto SOLO se dispara con esta firma (nunca con un error cualquiera →
-   * cierra el wipe-DoS). Va por `sendByPubkey`: si está apagado, el proxy lo encola 24 h.
+   * cierra el wipe-DoS). Va SELLADO a la llave del aparato (`tellDevice`): si está apagado, el proxio lo
+   * encola 24 h. Devuelve la orden, para dársela también a quien esté preguntando ahora mismo.
    */
   // `why`: por qué se le dice que se vaya. Sin él es una expulsión del acta; con
   // 'login-closed', un aparato de contraseña que sigue en el acta pero ya no tiene inicio de
@@ -623,8 +648,10 @@ export function createEnrollDesk ({
   async function emitRevoke (dpub, nonce, why = null) {
     const body = { op: 'revoke', sub: dpub, nonce, iat: Date.now(), exp: Date.now() + DEVICE_TTL_MS, ...(why ? { why } : {}) }
     const { signature } = await identity.signData(body)
-    try { sendByPubkey(dpub, { type: MSG_REVOKED, body, signature }) }
+    const order = { type: MSG_REVOKED, body, signature }
+    try { await tellDevice(dpub, order) }
     catch (e) { log('[vault] could not emit revoke:', e.message) }
+    return order
   }
 
   /** Revoca una delegación por `nonce` y avisa al dispositivo para que se autoborre. */
@@ -667,7 +694,7 @@ export function createEnrollDesk ({
    * que llegue se descarta sin contestar.
    */
   function ownsPairing (type, p) {
-    if (type === MSG_HELLO) { const sn = String(p?.sn || ''); return !!sn && (pending.has(sn) || gone.has(sn)) }
+    if (type === MSG_HELLO) { const sn = String(p?.sn || ''); return !!sn && (!!bySn(sn) || gone.has(sn)) }
     if (type === MSG_ENROLL) { const tk = String(p?.data?.token || ''); return !!tk && (pending.has(tk) || gone.has(tk)) }
     if (type === MSG_ACTA_SEALED) {
       const by = p?.acta?.sealedBy
@@ -677,7 +704,7 @@ export function createEnrollDesk ({
   }
 
   return {
-    ownsPairing,
+    ownsPairing, openGreeting,
     startPairing, stopPairing, handleEnroll, handleActaSealed, handleHello, approve, reject,
     listPending, findPending, emitRevoke, revoke, revokeDevice,
     get pendingCount () { return pending.size }

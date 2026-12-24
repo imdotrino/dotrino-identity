@@ -26,18 +26,21 @@
  * No reimplementa nada del ecosistema.
  */
 import { verifyChain, verifyDeviceSig } from '@dotrino/identity/capabilities'
-import { samePubkey } from '@dotrino/proxy-client'
-import { memberCanScope, sealersOf, memberScopes } from '@dotrino/identity/acta'
+import { samePubkey, isInviteSealed } from '@dotrino/proxy-client'
+import { memberCanScope, sealersOf, memberScopes, isEncPub } from '@dotrino/identity/acta'
 import { createEnrollDesk, deviceIdOf, DEVICE_TTL_MS, FRESH_WINDOW_MS } from './enroll.js'
 // Las constantes del protocolo salen del MISMO módulo que usa el daemon: si la lista
 // local se queda corta, el dispositivo deja de handle mensajes sin que nadie lo note.
 import { MSG, SCOPE } from './protocol.js'
+import { createSealedChannels } from './sealedChannels.js'
 // El canal donde se anuncia esta cuenta y la huella que lo nombra: la MISMA pieza que usa
 // el daemon y que lee quien entra con usuario y contraseña. Un canal que se escriba distinto
 // en cada bóveda no es el mismo canal.
 import { vaultChannel, accountFingerprint } from './passwordLogins.js'
 
 const SIGN_SCOPE = SCOPE.SIGN
+/** Lo que se le puede pedir a esta bóveda: si llega sellado, tiene que decir a qué llave contestar. */
+const ASKS = new Set([MSG.HELLO, MSG.ENROLL, MSG.ACTA_SEALED, MSG.RENEW, MSG.DEVICES, MSG.SIGN, MSG.GET, MSG.STORE, MSG.CHECK, MSG.LOGIN_START, MSG.LOGIN_FINISH, MSG.LOGIN_CLOSE])
 const RENEW_TTL_MS = DEVICE_TTL_MS             // la renovación extiende la misma ventana (30 días)
 
 /** deviceId legible (p. ej. `C440-AC0E`) desde una pubkey JWK. */
@@ -117,8 +120,6 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     return c
   })()
 
-  const selfCert = await getSelfCert()
-
   /**
    * ANUNCIARSE EN EL CANAL DE LA CUENTA, igual que el daemon del PC (`src/transport.js`).
    *
@@ -145,13 +146,31 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
   const identify = async () => {
     if (!client.token) return
     // El sobre lo arma el pilar (`identifyAs`), que le pone el destinatario.
-    await client.identifyAs({ publickey: iss, sign: (d) => identity.signData(d), cert: selfCert })
+    // Sin papel: la llave con la que se identifica ES la de la cuenta, y no hay nada que probar.
+    await client.identifyAs({ publickey: iss, sign: (d) => identity.signData(d) })
     await announce()
   }
   await identify()
   client.on('token', () => identify().catch(() => {}))
 
-  const send = (to, obj) => { try { client.send(to, obj) } catch (_) {} }
+  // LO QUE LLEGÓ SELLADO SE CONTESTA SELLADO, y un aviso sale sellado o no sale: igual que el
+  // núcleo (`core/vault.js`). `to` es un canal sellado o, si preguntaron en claro, el token.
+  const sealed = createSealedChannels({ client, log: (m) => console.warn('[device-vault] ' + m) })
+  const send = (to, obj) => {
+    const channel = sealed.channels.get(to)
+    if (channel) return channel(obj)
+    if (String(to).startsWith('sealed:')) return console.warn(`[device-vault] a sealed reply (${obj?.type}) had nowhere to go: its channel is gone`)
+    try { client.send(to, obj) } catch (_) {}
+  }
+  const tell = async (pub, obj) => {
+    const members = async () => {
+      const now = (await identity.profileActa?.().catch(() => null))?.acta
+      const past = (await identity.recentActas?.({ count: 5 }).catch(() => null))?.actas || []
+      return [now, ...[...past].reverse()].flatMap((a) => a?.members || [])
+    }
+    const peerEncPub = (await members()).find((m) => m.pub === pub && m.encPub)?.encPub || await client.encPubOf(pub)
+    await client.sendSealed([pub], obj, { peerEncPub, pilar: true })
+  }
 
   let _onPendingChange = () => {}
   /** @type {(info: { deviceId: string, profileId: string, seq: number }) => void} */
@@ -165,7 +184,8 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     iss,
     proxy,
     send,
-    sendByPubkey: (pub, obj) => { try { client.sendByPubkey(pub, obj) } catch (_) {} },
+    tellDevice: tell,
+    transportEncPub: () => /** @type {any} */ (client).myEncPub || null,
     defaultScope: [SIGN_SCOPE],
     defaultTtlMs: DEVICE_TTL_MS,
     // Camino A (la cuenta del aparato pasa a vivir aquí): sin la llave de cifrado, esta
@@ -241,7 +261,7 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     // Se busca en `revokedCerts`: desde que `issued` solo trae lo vigente, los retirados
     // ya no están ahí y este aviso dejaba de dispararse (se caía en silencio).
     const mine = (revokedCerts || issued || []).find((x) => x.sub === chk.device && x.revokedAt)
-    if (mine) desk.emitRevoke(chk.device, mine.nonce)
+    if (mine) send(from, await desk.emitRevoke(chk.device, mine.nonce))
   }
 
   /**
@@ -264,7 +284,7 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     const t = Date.now()
     if (t - (closedLoginTold.get(chk.device) || 0) >= 60_000) {
       closedLoginTold.set(chk.device, t)
-      desk.emitRevoke(chk.device, p?.cert?.nonce || null, 'login-closed')
+      desk.emitRevoke(chk.device, p?.cert?.nonce || null, 'login-closed').then((order) => send(from, order))
         .catch((e) => console.warn('[device-vault] could not tell a closed login to leave: ' + e.message))
     }
     return true
@@ -371,7 +391,7 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     // revocado — para que se apague solo en vez de quedarse creyendo que sigue dentro.
     const { revokedCerts, issued } = await identity.listDelegations()
     const mine = (revokedCerts || issued || []).find((x) => x.sub === pub && x.revokedAt)
-    if (mine) desk.emitRevoke(pub, mine.nonce)
+    if (mine) send(from, await desk.emitRevoke(pub, mine.nonce))
     send(from, { type: MSG.CHECKED, in: false })
   }
 
@@ -386,8 +406,22 @@ export async function startDeviceVault (identity, { proxyUrl, client: injectedCl
     send(from, { type: MSG.ERROR, error: `${name}: ${e?.message || e}` })
   })
 
-  client.on('message', (_from, p) => {
+  client.on('message', async (_from, p, meta) => {
     if (!p || typeof p !== 'object') return
+    // El saludo de un emparejamiento llega cerrado con la invitación: el `sn` ya no viaja.
+    let closed = !!meta?.sealed
+    if (isInviteSealed(p)) {
+      p = await desk.openGreeting(p)
+      if (!p) return
+      closed = true
+    }
+    // Lo sellado trae a qué llave contestarle: firmada (`data.rek`) o al lado, en lo que todavía
+    // no se firma (el saludo y OPAQUE). Sin ella no se contesta: hacerlo en claro abriría el sobre.
+    if (closed && ASKS.has(p.type)) {
+      const rek = p.data?.rek || p.rek
+      if (!isEncPub(rek)) return console.warn(`[device-vault] a sealed ${p.type} left no key to seal the answer to: ignored`)
+      _from = sealed.open(_from, rek)
+    }
     // El QR corto no lleva la llave: el aparato la pide con un HELLO presentando el `sn`.
     if (p.type === MSG.HELLO) handle('hello', desk.handleHello(_from, p), _from)
     else if (p.type === MSG.ENROLL) handle('enroll', desk.handleEnroll(_from, p), _from)

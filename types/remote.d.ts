@@ -1,7 +1,9 @@
 /**
  * Un aparato enrolado: su llave (en JWK, CryptoKey o un firmador externo) y su máquina.
  * @typedef {{ publickey: string, privateJwk?: JsonWebKey, privateKey?: import('./capabilities.js').SigningKey | null,
- *   sign?: (text: string) => Promise<string>, machine?: any, label?: string, deviceId?: string }} DeviceKey
+ *   sign?: (text: string) => Promise<string>, machine?: any, label?: string, deviceId?: string,
+ *   encKey?: CryptoKey | null }} DeviceKey  `encKey`: su privada de cifrado (la del acta), para abrir
+ *   los avisos que la bóveda le manda por su cuenta, como la expulsión.
  */
 /**
  * Lo que se usa del cliente del proxio (`@dotrino/proxy-client`), o del local que imita su forma.
@@ -260,7 +262,8 @@ export function isAuthenticAdminEvent({ body, signature, master }: {
 }): Promise<boolean>;
 export { MSG as VAULT_MSG };
 /**
- * Un aparato enrolado: su llave (en JWK, CryptoKey o un firmador externo) y su máquina.
+ * `encKey`: su privada de cifrado (la del acta), para abrir
+ *   los avisos que la bóveda le manda por su cuenta, como la expulsión.
  */
 export type DeviceKey = {
     publickey: string;
@@ -270,6 +273,7 @@ export type DeviceKey = {
     machine?: any;
     label?: string;
     deviceId?: string;
+    encKey?: CryptoKey | null;
 };
 /**
  * Lo que se usa del cliente del proxio (`@dotrino/proxy-client`), o del local que imita su forma.
@@ -305,8 +309,6 @@ export type PairingContext = {
     to?: string | null;
 };
 declare namespace MSG {
-    let HELLO: string;
-    let HELLO_OK: string;
     let ENROLL: string;
     let ENROLL_CHALLENGE: string;
     let ENROLLED: string;
