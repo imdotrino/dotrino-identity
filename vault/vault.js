@@ -10,7 +10,7 @@
 
 import { createSync } from './sync.js'
 import {
-  initPeerStorage, loadPeers, savePeers, setPeersDirect, upsertPeer, onDirty
+  initPeerStorage, refreshPeers, flushPeers, loadPeers, savePeers, setPeersDirect, upsertPeer, onDirty
 } from './peerStore.js'
 import { createIdentityCore } from './core.js'
 import { keyLabel } from './capabilities.js'
@@ -157,7 +157,7 @@ import { useBackend as usePeerBackend } from './peerStore.js'
 
   const core = await createIdentityCore({
     kv,
-    peers: { initPeerStorage, loadPeers, savePeers, setPeersDirect, upsertPeer, onDirty },
+    peers: { initPeerStorage, refreshPeers, loadPeers, savePeers, setPeersDirect, upsertPeer, onDirty },
     makeSync: createSync,
     keyStore,
     sessionKv,
@@ -595,6 +595,9 @@ import { useBackend as usePeerBackend } from './peerStore.js'
       // llama suele NAVEGAR en cuanto recibe la respuesta (entrar con contraseña vuelve a
       // donde estaba; cambiar de perfil recarga), y eso destruye este iframe con la cola a
       // medias: la cuenta quedaba en Pedidos y no en la lista de perfiles (2026-10-12).
+      // Y en todas partes, la libreta: contestar «añadido» antes de guardarlo deja que la app se
+      // cierre, o que otra pestaña pregunte, cuando todavía no está.
+      await flushPeers()
       if (native) await native.flush()
       reply({ result })
     } catch (err) {
