@@ -88,7 +88,9 @@ export const VENDORED = [
       // y webrtc.js los importan. cdn-file.js (el disco) no viaja: solo lo carga Node.
       'cdn.js', 'superpeer.js', 'waiting.js', 'reminders.js', 'records.js', 'signalbox.js', 'negotiate.decision.js',
       // EL SALUDO DEL EMPAREJAMIENTO, CIFRADO (≥ 0.84): lo usan el que se empareja y la bóveda.
-      'invite-seal.js'],
+      'invite-seal.js',
+      // LA MARCA DEL TIMBRE (≥ 0.86): client.js la importa.
+      'ring-mark.js'],
     note: [
       'sealing.js resuelve @dotrino/identity/content de forma PEREZOSA (= ../../content.js',
       'por el import map): solo se carga si de verdad se sella algo.',
