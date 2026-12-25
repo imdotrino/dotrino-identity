@@ -55,7 +55,8 @@ import { enrollDevice as remoteEnroll, requestSign as remoteSign, requestStore a
  * El libro de contactos que usa el núcleo: la interfaz de `vault/peerStore.js`.
  * @typedef {{ initPeerStorage (): Promise<import('./peerStore.js').PeerBook>,
  *   loadPeers (): import('./peerStore.js').PeerBook, savePeers (p: import('./peerStore.js').PeerBook): void,
- *   setPeersDirect (p: import('./peerStore.js').PeerBook): void,
+ *   setPeersDirect (p: import('./peerStore.js').PeerBook, from?: import('./peerStore.js').PeerBook): void,
+ *   refreshPeers? (): Promise<void>,
  *   upsertPeer (publickey: string, patch: Record<string, any>): import('./peerStore.js').PeerRecord,
  *   onDirty (fn: (() => void) | null): void,
  *   setProfile? (pid: string | null, opts?: { volatile?: boolean }): void | Promise<void>,
@@ -1859,6 +1860,13 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
 
   // ----- la nota privada, fuera de lo firmado (privateNotes.js) -----
 
+  /**
+   * La libreta con lo que hayan guardado las OTRAS pestañas (cada app abre su iframe). Es lo que
+   * se usa para contestar; `loadPeers` a secas, para seguir sin esperar. Las fichas no se modifican
+   * en su sitio, se sustituyen: así se sabe qué cambió (`peerBook.js`).
+   */
+  async function freshPeers () { await peers.refreshPeers?.(); return loadPeers() }
+
   /** Saca del libro abierto las notas que quedaran dentro de un sobre. No necesita la llave. */
   function cleanPeerBook () {
     const book = loadPeers()
@@ -1978,7 +1986,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       encPrivateJwk: null,
       encPublicJwk: encKeypair?.publicJwk || null,
       me: loadMe(),
-      peers: loadPeers()
+      peers: await freshPeers()
     }
   }
 
@@ -1993,6 +2001,9 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       kv.setItem(storageKey, JSON.stringify({ privateJwk, publicJwk }))
     }
   }
+
+  /** La libreta de la que partió la última fusión con Drive (van de una en una). @type {import('./peerStore.js').PeerBook | undefined} */
+  let mergedFrom
 
   /** @param {any} merged */
   async function applyMergedFromSync (merged) {
@@ -2014,15 +2025,18 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       }
     }
     if (merged.peers && typeof merged.peers === 'object') {
-      setPeersDirect(takeNotesOutOfBook(merged.peers))
+      setPeersDirect(takeNotesOutOfBook(merged.peers), mergedFrom)
       signPendingRatings()
     }
   }
 
   /** @param {any} local @param {any} remote */
   async function mergeForSync (local, remote) {
+    /** @type {import('./peerStore.js').PeerBook} */
+    const from = { ...local.peers }
+    mergedFrom = from
     if (!remote) return { merged: local, changed: false }
-    const { merged: mergedPeers, changed } = await mergePeerMaps(local.peers || {}, remote.peers || {})
+    const { merged: mergedPeers, changed } = await mergePeerMaps(from, remote.peers || {})
     return {
       merged: {
         privateJwk: local.privateJwk || remote.privateJwk,
@@ -2497,7 +2511,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async getPeer ({ publickey }) {
-      const p = loadPeers()
+      const p = await freshPeers()
       return p[publickey] || null
     },
 
@@ -2532,7 +2546,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
      * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
      */
     async setRating ({ publickey, rating, notes }) {
-      const prev = loadPeers()[publickey]
+      const prev = (await freshPeers())[publickey]
       const note = typeof notes === 'string' ? notes.slice(0, 500) : ''
       const number = rating == null ? NaN : Number(rating)
       const noteOnly = Number.isNaN(number) || (number <= 0 && !!note && !prev?.myRating)
@@ -2563,7 +2577,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async mergeEndorsements ({ subject, endorsements, askerPubkey }) {
       if (!subject || !Array.isArray(endorsements)) return { merged: 0, total: 0 }
-      const existing = loadPeers()[subject] || { publickey: subject, firstSeen: Date.now() }
+      const existing = (await freshPeers())[subject] || { publickey: subject, firstSeen: Date.now() }
       const current = Array.isArray(existing.endorsements) ? existing.endorsements : []
       const byRater = new Map()
       for (const e of current) if (e?.ratedBy) byRater.set(e.ratedBy, e)
@@ -2592,7 +2606,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       peersMap[subject] = { ...(peersMap[subject] || existing), publickey: subject, endorsements: all, lastSeen: Date.now() }
       if (typeof askerPubkey === 'string' && askerPubkey && askerPubkey !== publickeyJwkStr) {
         const askerRecord = peersMap[askerPubkey] || { publickey: askerPubkey, firstSeen: Date.now() }
-        const stats = askerRecord.queryStats || { queriesMade: 0, queriesKnown: 0 }
+        const stats = { queriesMade: 0, queriesKnown: 0, ...askerRecord.queryStats }
         stats.queriesMade = (stats.queriesMade || 0) + 1
         const knewIt = !!(existing.myRating) || (Array.isArray(existing.endorsements) && existing.endorsements.length > 0)
         if (knewIt) stats.queriesKnown = (stats.queriesKnown || 0) + 1
@@ -2608,6 +2622,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
      * @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía
      */
     async getRatingsForSubject ({ subject }) {
+      await freshPeers()
       try { await signPendingRating(subject) } catch (e) { console.warn('[identity] could not sign the rating again without its note:', /** @type {any} */ (e)?.message || e) }
       const r = loadPeers()[subject]
       const endorsements = Array.isArray(r?.endorsements) ? r.endorsements : []
@@ -2617,9 +2632,9 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async recordQuery ({ askerPubkey, subject }) {
       if (!askerPubkey || askerPubkey === publickeyJwkStr) return null
-      const peersMap = loadPeers()
+      const peersMap = await freshPeers()
       const askerRecord = peersMap[askerPubkey] || { publickey: askerPubkey, firstSeen: Date.now() }
-      const stats = askerRecord.queryStats || { queriesMade: 0, queriesKnown: 0 }
+      const stats = { queriesMade: 0, queriesKnown: 0, ...askerRecord.queryStats }
       stats.queriesMade = (stats.queriesMade || 0) + 1
       if (subject) {
         const subjectRec = peersMap[subject]
@@ -2632,12 +2647,12 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     },
 
     async listPeers () {
-      return Object.values(loadPeers()).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
+      return Object.values(await freshPeers()).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
     },
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async forgetPeer ({ publickey }) {
-      const p = loadPeers()
+      const p = await freshPeers()
       delete p[publickey]
       savePeers(p)
     },
@@ -2666,10 +2681,9 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
     async removeContact ({ publickey }) {
-      const p = loadPeers()
-      const rec = p[publickey]
-      if (!rec) return null
-      delete rec.isContact
+      const p = await freshPeers()
+      if (!p[publickey]) return null
+      const { isContact: _gone, ...rec } = p[publickey]
       // Quitarlo es un CAMBIO: con fecha, para que no vuelva desde otro aparato (`peerSync.js`).
       rec.changedAt = Date.now()
       p[publickey] = rec
@@ -3536,7 +3550,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
      */
     async adoptPeerCard ({ card } = {}) {
       if (!card?.profileId) throw new Error('invalid card')
-      const peers = loadPeers()
+      const peers = await freshPeers()
       const prev = peers[card.profileId]?.card || null
       const r = await Acta.canAdoptCard({ card, current: prev })
       if (!r.adopt) return { adopted: false, reason: r.reason, devices: (prev?.keys || []).length }
@@ -4095,7 +4109,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     },
 
     async listContacts () {
-      return Object.values(loadPeers()).filter(p => p && p.isContact).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
+      return Object.values(await freshPeers()).filter(p => p && p.isContact).sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0))
     },
 
     /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
@@ -4152,7 +4166,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
       if (typeof plaintext !== 'string') throw new Error('plaintext required')
       // Expandir cada destinatario a TODOS los dispositivos de su perfil que conozcamos.
       const encPubs = new Set()
-      const peers = loadPeers()
+      const peers = await freshPeers()
       for (const r of recipients) {
         if (!r) continue
         if (r.encryptionPubkey) encPubs.add(r.encryptionPubkey)
@@ -4191,7 +4205,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         encPrivateJwk: encKeys?.privateJwk || null,
         encPublicJwk: encKeys?.publicJwk || null,
         me: loadMe(),
-        peers: loadPeers(),
+        peers: await freshPeers(),
         exportedAt: new Date().toISOString()
       }
     },
@@ -4216,7 +4230,7 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
         kv.removeItem(ENC_KEY_STORAGE)
       }
       if (peersIn && typeof peersIn === 'object' && Object.keys(peersIn).length) {
-        savePeers({ ...loadPeers(), ...takeNotesOutOfBook(peersIn) })
+        savePeers({ ...await freshPeers(), ...takeNotesOutOfBook(peersIn) })
       }
       keypair = await loadOrCreateKeypair()
       publickeyJwkStr = JSON.stringify(keypair.publicJwk)
@@ -4398,12 +4412,12 @@ export async function createIdentityCore ({ kv: hostKv, peers, makeSync = null, 
     if (!loadVaultCert()?.cert || volatilePids.has(currentPid)) return
     peerSyncRunning = true
     try {
-      const { incoming } = await syncPeers({ peers: loadPeers(), call: (method, args) => handlers.vaultStore({ method, args }) })
+      const { incoming } = await syncPeers({ peers: await freshPeers(), call: (method, args) => handlers.vaultStore({ method, args }) })
       if (incoming.length) {
-        const here = loadPeers()
+        const here = { ...await freshPeers() }
         const { merged, changed } = await mergePeerMaps(here, Object.fromEntries(incoming.map((r) => [r.publickey, r])))
         // Fundido en su sitio, sin volver a marcar sucio (sería subirlo otra vez para nada).
-        if (changed) { setPeersDirect(merged); signPendingRatings() }
+        if (changed) { setPeersDirect(merged, here); signPendingRatings() }
       }
     } catch (e) {
       const err = /** @type {any} */ (e)

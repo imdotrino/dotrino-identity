@@ -135,7 +135,13 @@ export function createIdentityCore({ kv: hostKv, peers, makeSync, keyStore: host
         /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
         updateContact({ publickey, patch }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
         /** @param {HandlerParams} params  lo que llega por `postMessage` o la API: sin comprobar todavía */
-        removeContact({ publickey }: HandlerParams): Promise<import("./peerStore.js").PeerRecord>;
+        removeContact({ publickey }: HandlerParams): Promise<{
+            [x: string]: any;
+            publickey: string;
+            firstSeen?: number;
+            lastSeen?: number;
+            changedAt?: number;
+        }>;
         /**
          * Firma. Con `sign` en el acta, firma aquí mismo (como siempre). Si este dispositivo
          * RENUNCIÓ a firmar —o el master se lo quitó— la petición se re-enruta a quien sí
@@ -1189,7 +1195,8 @@ export function createIdentityCore({ kv: hostKv, peers, makeSync, keyStore: host
  * El libro de contactos que usa el núcleo: la interfaz de `vault/peerStore.js`.
  * @typedef {{ initPeerStorage (): Promise<import('./peerStore.js').PeerBook>,
  *   loadPeers (): import('./peerStore.js').PeerBook, savePeers (p: import('./peerStore.js').PeerBook): void,
- *   setPeersDirect (p: import('./peerStore.js').PeerBook): void,
+ *   setPeersDirect (p: import('./peerStore.js').PeerBook, from?: import('./peerStore.js').PeerBook): void,
+ *   refreshPeers? (): Promise<void>,
  *   upsertPeer (publickey: string, patch: Record<string, any>): import('./peerStore.js').PeerRecord,
  *   onDirty (fn: (() => void) | null): void,
  *   setProfile? (pid: string | null, opts?: { volatile?: boolean }): void | Promise<void>,
@@ -1302,7 +1309,8 @@ export type CorePeers = {
     initPeerStorage(): Promise<import("./peerStore.js").PeerBook>;
     loadPeers(): import("./peerStore.js").PeerBook;
     savePeers(p: import("./peerStore.js").PeerBook): void;
-    setPeersDirect(p: import("./peerStore.js").PeerBook): void;
+    setPeersDirect(p: import("./peerStore.js").PeerBook, from?: import("./peerStore.js").PeerBook): void;
+    refreshPeers?(): Promise<void>;
     upsertPeer(publickey: string, patch: Record<string, any>): import("./peerStore.js").PeerRecord;
     onDirty(fn: (() => void) | null): void;
     setProfile?(pid: string | null, opts?: {

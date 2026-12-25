@@ -20,6 +20,7 @@ import path from 'node:path'
 import os from 'node:os'
 import { createIdentityCore } from '../vault/core.js'
 import { IdentityFacade } from '../vault/facade.js'
+import { diffBooks, patchOf, updateStored } from '../vault/peerBook.js'
 
 /**
  * Cifrado en reposo del archivo de la identidad (lo pone quien hospeda, p. ej. la bóveda).
@@ -59,22 +60,39 @@ function fileKv (filePath, atRest = null) {
 }
 
 /**
- * Peer book respaldado por un archivo JSON (interfaz de vault/peerStore.js).
+ * Peer book respaldado por un archivo JSON (interfaz de vault/peerStore.js). Como allí, se guarda
+ * solo lo que cambió sobre lo que haya en el archivo: otro proceso puede tener abierta la misma
+ * carpeta. Leer y escribir van seguidos, pero sin candado entre procesos.
  * @param {string} filePath
  * @returns {import('../vault/core.js').CorePeers}
  */
 function filePeers (filePath) {
   /** @type {import('../vault/peerStore.js').PeerBook} */
   let peers = {}
+  /** Cómo quedó la última vez: contra ella se mira qué cambió. @type {import('../vault/peerStore.js').PeerBook} */
+  let base = {}
   /** @type {(() => void) | null} */
   let markDirty = null
   /** @type {string | null} */
   let pid = null // multi-perfil: el peer book se namespacea por perfil
   const fileFor = () => pid ? path.join(path.dirname(filePath), `peers.${pid}.json`) : filePath
-  const flush = () => {
+  /** @param {import('../vault/peerStore.js').PeerBook} book */
+  const show = (book) => { peers = book; base = { ...book } }
+  /** Lo del archivo; si no está o no se puede leer, lo que se tenía a la vista. */
+  const read = () => {
+    try { return JSON.parse(fs.readFileSync(fileFor(), 'utf8')) || {} } catch (_) { return base }
+  }
+  /** @param {import('../vault/peerBook.js').BookChanges} changes */
+  const commit = (changes) => {
+    const { book, dirty } = updateStored(read(), [changes])
+    show(book)
+    if (!dirty) return
     const f = fileFor()
     fs.mkdirSync(path.dirname(f), { recursive: true })
-    fs.writeFileSync(f, JSON.stringify(peers))
+    // A un archivo aparte y se cambia de nombre: quien lea a la vez nunca ve uno a medias.
+    const tmp = `${f}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(book))
+    fs.renameSync(tmp, f)
   }
   return {
     /** @param {string | null} p */
@@ -90,20 +108,13 @@ function filePeers (filePath) {
         }
       } catch (_) { /* sin peers viejos */ }
     },
-    async initPeerStorage () {
-      const f = fileFor()
-      try {
-        peers = (fs.existsSync(f)) ? (JSON.parse(fs.readFileSync(f, 'utf8')) || {}) : {}
-      } catch (_) { peers = {} }
-      return peers
-    },
+    async initPeerStorage () { base = {}; show(read()); return peers },
+    async refreshPeers () { commit(new Map()) },
     loadPeers: () => peers,
-    savePeers: (/** @type {import('../vault/peerStore.js').PeerBook} */ next) => { peers = next; flush(); if (markDirty) markDirty() },
-    setPeersDirect: (/** @type {import('../vault/peerStore.js').PeerBook} */ next) => { peers = next; flush() },
+    savePeers: (/** @type {import('../vault/peerStore.js').PeerBook} */ next) => { commit(diffBooks(base, next, { forget: true })); if (markDirty) markDirty() },
+    setPeersDirect: (/** @type {import('../vault/peerStore.js').PeerBook} */ next, from = base) => { commit(diffBooks(from, next, { forget: false })) },
     upsertPeer: (/** @type {string} */ publickey, /** @type {Record<string, any>} */ patch) => {
-      const existing = peers[publickey] || { publickey, firstSeen: Date.now() }
-      peers[publickey] = { ...existing, ...patch, publickey, lastSeen: Date.now() }
-      flush()
+      commit(patchOf(publickey, patch))
       if (markDirty) markDirty()
       return peers[publickey]
     },

@@ -328,6 +328,7 @@ await id.syncLock()
 - `notes` (tu nota privada): gana la que cambió después (`notesAt`).
 - `myRating`: el envelope con mayor `issuedAt` gana. Si llega con nota (de un aparato sin actualizar), la nota pasa a `notes` y la calificación se vuelve a firmar sin ella.
 - `endorsements`: unión dedup por `ratedBy`; firmas re-verificadas antes de aceptar, y sin notas.
+- Entre pestañas del mismo navegador (cada app abre su iframe): cada una guarda solo lo que cambió sobre lo que haya en IndexedDB, en una transacción; ninguna borra lo que apuntó otra (`vault/peerBook.js`).
 - Concurrencia: optimistic-lock con `If-Match: <etag>` en Drive. Si 412, pull → merge → push (3 reintentos).
 
 **Trade-off**: si el usuario pierde la passphrase, el blob es irrecuperable. Es coherente con E2E — ni Google ni el desarrollador pueden recuperarlo.
